@@ -22,9 +22,17 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     const uid = () => String(runtime.getCurrentUser().id);
 
     // Ruta independiente de las matrices.
-    function aprobacionGeneral(rec, cfg) {
+    function exentoPorBase(rec, cfg) {
         return !M.isOn(val(rec, 'custbody_licitacion')) &&
-            (!C.applies(rec, cfg, 'initial') || M.checked(rec).length === 0);
+            C.applies(rec, cfg, 'initial') &&
+            M.clienteCoincideBase(rec, cfg);
+    }
+
+    function aprobacionGeneral(rec, cfg) {
+        if (M.isOn(val(rec, 'custbody_licitacion'))) return false;
+        if (!C.applies(rec, cfg, 'initial')) return true;
+        if (exentoPorBase(rec, cfg)) return false;
+        return M.checked(rec).length === 0;
     }
 
     function processGeneralApproval(rec, cfg) {
@@ -78,6 +86,11 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     }
 
     function ensureAllowed(rec, cfg) {
+        if (exentoPorBase(rec, cfg)) {
+            C.fail('El cliente coincide con los términos y nivel de precio base. ' +
+                'La OV está exenta de matrices; guarde la OV en edición ' +
+                'para recalcular su estado, en lugar de autorizarla.');
+        }
         if (Close.isClosed(rec)) {
             C.fail('Esta orden está cerrada definitivamente. No admite nuevas aprobaciones ni rechazos.');
         }
@@ -193,6 +206,9 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     function processApproval(id, action, reasonId) {
         const cfg = C.get();
         const rec = load(id);
+        if (action !== 'close' && exentoPorBase(rec, cfg)) {
+            C.fail('La OV está exenta de aprobación comercial por el perfil base del cliente.');
+        }
         if (action === 'approve' && aprobacionGeneral(rec, cfg)) {
             return processGeneralApproval(rec, cfg);
         }

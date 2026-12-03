@@ -55,6 +55,33 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
     }
     function writeHistory(rec, h) { put(rec, F.history, JSON.stringify(h)); }
 
+    // Exención PRIORITARIA para formularios de aprobación inicial: basta con que
+    // ambos atributos del cliente coincidan con la configuración comercial BASE.
+    // No utilizar lockTerms / lockPrice: son para proteger el cambio de cliente.
+    function coincideBase(terms, price, cfg) {
+        return !!cfg.baseTerms && !!cfg.basePrice && !!terms && !!price &&
+            String(terms) === String(cfg.baseTerms) &&
+            String(price) === String(cfg.basePrice);
+    }
+
+    // Consulta ligera para VIEW y Suitelet; los checks existentes no se usan
+    // para decidir la exención. Son condiciones de otras matrices.
+    function clienteCoincideBase(rec, cfg) {
+        const entity = get(rec, 'entity');
+        if (!entity) return false;
+        let x;
+        try {
+            x = search.lookupFields({
+                type: search.Type.CUSTOMER, id: entity,
+                columns: ['terms', 'pricelevel']
+            });
+        } catch (e) {
+            C.fail('No fue posible validar el perfil base del cliente ' + entity +
+                '. Detalle: ' + e.message);
+        }
+        return coincideBase(sel(x.terms), sel(x.pricelevel), cfg);
+    }
+
     function customerInfo(rec, cfg) {
         const entity = get(rec, 'entity');
         if (!entity) C.fail('La OV no tiene cliente; no se pueden evaluar condiciones comerciales.');
@@ -94,6 +121,7 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
         // la regla de excedido utiliza x.limit (null cuando está sin definir).
         put(rec, 'custbody_nso_limite_credito', x.limit === null ? 0 : x.limit);
         put(rec, 'custbody_nso_limite_credito_actual', x.balance + x.total);
+        return x; // Evita otra consulta al cliente en el beforeSubmit.
     }
 
     function matrix(code, subsidiary, cfg) {
@@ -277,6 +305,7 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
         }
         return {reason:text,closedLines:!!cfg.closeOnReject};
     }
-    return {RULES,checked,readHistory,writeHistory,blankHistory,refreshConditions,matrix,
+    return {RULES,checked,readHistory,writeHistory,blankHistory,refreshConditions,
+        coincideBase,clienteCoincideBase,matrix,
         nextStage,allDone,resetApprovals,sync,changed,approve,reject,isOn};
 });

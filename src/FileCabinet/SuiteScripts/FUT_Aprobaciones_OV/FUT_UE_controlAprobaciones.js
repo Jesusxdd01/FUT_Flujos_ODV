@@ -22,9 +22,31 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
 
     // Sin matrices: todo usuario con acceso a la OV puede aprobar desde el botón FUT.
     // Las licitaciones conservan su flujo independiente.
+    function exentoPorBase(rec, cfg) {
+        return controlled(rec, cfg) && M.clienteCoincideBase(rec, cfg);
+    }
+
     function aprobacionGeneral(rec, cfg) {
-        return nonTender(rec) &&
-            (!controlled(rec, cfg) || M.checked(rec).length === 0);
+        if (!nonTender(rec)) return false;
+        if (!controlled(rec, cfg)) return true;
+        // PRIORIDAD ABSOLUTA: cliente con ambos valores BASE nunca solicita
+        // aprobación, incluso si otros checks comerciales están encendidos.
+        if (exentoPorBase(rec, cfg)) return false;
+        return M.checked(rec).length === 0;
+    }
+
+    function liberarPorPerfilBase(rec, h, cfg) {
+        h.state = 'approved';
+        delete h.generalApproval;
+        h.baseExemption = {
+            terms: String(cfg.baseTerms),
+            price: String(cfg.basePrice),
+            at: new Date().toISOString()
+        };
+        M.writeHistory(rec, h);
+        rec.setValue({fieldId: 'orderstatus', value: 'B'});
+        rec.setValue({fieldId: F.next, value: []});
+        rec.setValue({fieldId: F.level, value: null});
     }
 
     function iniciarAprobacionGeneral(rec, h) {
@@ -188,13 +210,14 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
             return;
         }
-        const general = aprobacionGeneral(rec, cfg);
+        const baseExento = exentoPorBase(rec, cfg);
+        const general = !baseExento && aprobacionGeneral(rec, cfg);
         if (!aplica && !general) return;
         const status = String(value(rec, 'orderstatus') || '');
         if (status !== 'A' && status !== 'B') return;
 
         ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
-        if (status === 'A') {
+        if (status === 'A' && !baseExento) {
             if (general) {
                 // También cubre OV antiguas devueltas manualmente a Pendiente.
                 try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
@@ -359,8 +382,14 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             M.resetApprovals(rec, previous, create);
             // Las condiciones comerciales se calculan únicamente para los
             // formularios que entran al flujo de matrices.
-            if (nowInit) M.refreshConditions(rec, cfg);
-            if (aprobacionGeneral(rec, cfg)) {
+            const x = nowInit ? M.refreshConditions(rec, cfg) : null;
+            // Prioridad 1: exención completa por términos Y precio base.
+            // No depende del resto de checks comerciales, ni consulta matrices.
+            const baseExento = nowInit && x &&
+                M.coincideBase(x.terms, x.price, cfg);
+            if (baseExento) {
+                liberarPorPerfilBase(rec, M.readHistory(rec), cfg);
+            } else if (aprobacionGeneral(rec, cfg)) {
                 iniciarAprobacionGeneral(rec, M.readHistory(rec));
             } else {
                 M.sync(rec, cfg, M.readHistory(rec));
@@ -369,8 +398,22 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 id: rec.id || null, tranid: value(rec, 'tranid'), evento: event,
                 ciclo: M.readHistory(rec).cycle, form: value(rec, 'customform'),
                 condiciones: M.checked(rec).map(x => x.code),
-                modo: aprobacionGeneral(rec, cfg) ? 'GENERAL' : 'MATRICES'
+                modo: baseExento ? 'EXENTO_BASE' :
+                    (aprobacionGeneral(rec, cfg) ? 'GENERAL' : 'MATRICES')
             })});
+            return;
+        }
+        // Compatibilidad con OV antiguas que quedaron pendientes por la lógica
+        // previa: al abrirlas en EDIT y guardar, aplicar la exención si el
+        // cliente actual coincide con ambos valores base.
+        if (nowInit && prior &&
+            String(value(prior, 'orderstatus') || '') === 'A' &&
+            M.readHistory(prior).state !== 'rejected' &&
+            exentoPorBase(rec, cfg)) {
+            const h = M.resetApprovals(rec, M.readHistory(prior), false);
+            liberarPorPerfilBase(rec, h, cfg);
+            log.audit({title: 'FUT Exención base sobre OV existente',
+                details: JSON.stringify({id: rec.id, ciclo: h.cycle})});
             return;
         }
         if (!old || !nowInit) return;
@@ -464,6 +507,23 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             const anterior = create ? null : M.readHistory(ctx.oldRecord);
             if (!create && actual.cycle <= anterior.cycle) return;
             const tipo = create ? 'INICIO' : 'REAPROBACIÓN';
+            if (actual.baseExemption && actual.state === 'approved') {
+                // Exención automática: sin solicitudes ni resultados por matriz.
+                const salida = H.registrarSeguro({
+                    ordenId: id, usuarioId: runtime.getCurrentUser().id,
+                    tipo, ciclo: actual.cycle,
+                    detalle: 'Liberación automática por coincidencia de términos y ' +
+                        'nivel de precio base. No se solicitaron aprobaciones por matrices.',
+                    estadoAnterior: create ? 'SIN REGISTRO' :
+                        String(value(ctx.oldRecord, 'orderstatus') || '') + '/' + anterior.state,
+                    estadoNuevo: String(value(rec, 'orderstatus') || '') + '/' + actual.state,
+                    origen: 'USER_EVENT', envios: [], errorNotificacion: '',
+                    clave: 'FUT_EVT_' + id + '_EXENTO_BASE_C' + actual.cycle
+                });
+                if (!salida.ok) log.error({title:'Historial de exención pendiente',
+                    details:JSON.stringify({orden:id,error:salida.mensaje})});
+                return;
+            }
             const estadoAnterior = create ? 'SIN REGISTRO' :
                 String(value(ctx.oldRecord, 'orderstatus') || '') + '/' + anterior.state;
             const camposEditados = create ? '' : resumenCamposEditados(ctx.oldRecord, rec);
