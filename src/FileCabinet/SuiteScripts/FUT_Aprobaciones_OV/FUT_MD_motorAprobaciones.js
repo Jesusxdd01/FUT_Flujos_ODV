@@ -124,6 +124,32 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
         return x; // Evita otra consulta al cliente en el beforeSubmit.
     }
 
+    // Los aprobadores provienen de un campo Multi Select de Netsoft.
+    // Los resultados de búsqueda pueden mostrar IDs separados por coma y,
+    // dependiendo del origen/representación, por caracteres de control (0x05).
+    // NO reutilizar C.idList() para este campo: fue diseñado para listas de
+    // configuración en texto y no interpreta todas las representaciones Multi Select.
+    function idsAprobadores(raw, detalleId, condicion) {
+        const entradas = Array.isArray(raw) ? raw : [raw];
+        const tokens = [];
+        for (const entrada of entradas) {
+            if (entrada === null || entrada === undefined || entrada === '') continue;
+            const valor = entrada && typeof entrada === 'object'
+                ? entrada.value : entrada;
+            if (valor === null || valor === undefined || valor === '') continue;
+            String(valor).split(/[\s,;\u0000-\u001F]+/).forEach(id => {
+                if (id) tokens.push(id);
+            });
+        }
+        const invalidos = tokens.filter(id => !/^\d+$/.test(id) || Number(id) <= 0);
+        if (invalidos.length) {
+            C.fail('Formato de aprobadores inválido en detalle de matriz ' +
+                detalleId + ', condición ' + condicion + '. Revise el campo ' +
+                'custrecord_dapm_approval_alternate (IDs no numéricos).');
+        }
+        return [...new Set(tokens)];
+    }
+
     function matrix(code, subsidiary, cfg) {
         const parents = [];
         search.create({
@@ -143,7 +169,9 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
             columns:['custrecord_dapm_level_approval','custrecord_dapm_approval_alternate']
         }).run().each(row => {
             const lvl = Number(row.getValue({name:'custrecord_dapm_level_approval'}));
-            const users = C.idList(row.getValue({name:'custrecord_dapm_approval_alternate'}));
+            const users = idsAprobadores(
+                row.getValue({name:'custrecord_dapm_approval_alternate'}),
+                String(row.id || ''), code);
             if (![1,2].includes(lvl)) C.fail('Nivel de matriz no soportado: ' + lvl + ' en condición ' + code);
             if (!result[lvl]) result[lvl] = new Set();
             users.forEach(id => result[lvl].add(id));
@@ -260,25 +288,44 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
         }
         return false;
     }
+    // Etapas de condiciones DIFERENTES que el usuario puede autorizar.
+    // Mantiene el orden de niveles dentro de cada condición; una etapa de
+    // otra condición no bloquea las autorizaciones para las que ya tiene permiso.
+    function etapasDisponibles(rec, cfg, hist, userId) {
+        if (hist.state === 'closed' || hist.state === 'rejected') return [];
+        const usuario = String(userId);
+        const disponibles = [];
+        for (const group of stageList(rec, cfg)) {
+            // No autorizar una matriz incompleta: su configuración debe revisarse.
+            if (!group.levels.length || group.levels.some(l => !l.users.length)) continue;
+            const aprobados = hist.done[group.rule.code] || {};
+            const pendiente = group.levels.find(l => !aprobados[l.level]);
+            if (pendiente && pendiente.users.includes(usuario)) {
+                disponibles.push({rule: group.rule, level: pendiente.level,
+                    users: pendiente.users});
+            }
+        }
+        return disponibles;
+    }
+
     function approve(rec,cfg,userId) {
         const h=readHistory(rec);
+        if (h.state === 'closed') C.fail('La orden está cerrada y no admite autorizaciones.');
         if (h.state === 'rejected') C.fail('La orden fue rechazada y no está disponible para aprobación.');
         if (get(rec,'orderstatus') !== 'A') C.fail('La orden ya no está pendiente de aprobación. Actualice su pantalla.');
-        const actions=[];
-        let previousCode='', previousLevel=0;
-        // Conserva multi-aprobación si el usuario pertenece a matrices sucesivas,
-        // pero no salta del nivel 1 al 2 de una misma condición en un solo clic.
-        for (let i=0;i<16;i++) {
-            const next=nextStage(rec,cfg,h);
-            if (!next || next.blocked) break;
-            if (!next.users.includes(String(userId))) break;
-            if (next.rule.code===previousCode && next.level!==previousLevel) break;
-            if (!h.done[next.rule.code]) h.done[next.rule.code]={};
-            h.done[next.rule.code][next.level]={by:String(userId),at:new Date().toISOString()};
-            actions.push(next.rule.name+' (nivel '+next.level+')');
-            previousCode=next.rule.code; previousLevel=next.level;
+        const autorizables = etapasDisponibles(rec,cfg,h,userId);
+        if (!autorizables.length) {
+            C.fail('No está autorizado en ninguna etapa pendiente de las matrices ' +
+                'comerciales de esta orden. Revise el nivel y la asignación de aprobadores.');
         }
-        if (!actions.length) C.fail('No está autorizado en la matriz vigente para el siguiente nivel o condición de esta orden.');
+        const actions=[];
+        for (const etapa of autorizables) {
+            if (!h.done[etapa.rule.code]) h.done[etapa.rule.code]={};
+            h.done[etapa.rule.code][etapa.level]={by:String(userId),at:new Date().toISOString()};
+            actions.push(etapa.rule.name+' (nivel '+etapa.level+')');
+        }
+        // Consolida todos los checks al finalizar. Una condición con dos
+        // niveles conserva el check final en F hasta que ambos estén aprobados.
         sync(rec,cfg,h);
         return {actions, complete:allDone(rec,cfg,h)};
     }
@@ -307,5 +354,5 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
     }
     return {RULES,checked,readHistory,writeHistory,blankHistory,refreshConditions,
         coincideBase,clienteCoincideBase,matrix,
-        nextStage,allDone,resetApprovals,sync,changed,approve,reject,isOn};
+        nextStage,allDone,resetApprovals,sync,changed,etapasDisponibles,approve,reject,isOn};
 });

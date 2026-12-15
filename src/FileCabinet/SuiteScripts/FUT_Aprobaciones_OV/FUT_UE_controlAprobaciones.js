@@ -285,22 +285,59 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             } else {
                 const hist = M.readHistory(rec);
                 const next = M.nextStage(rec, cfg, hist);
+                const usuario = String(runtime.getCurrentUser().id);
+                const disponibles = M.etapasDisponibles(rec, cfg, hist, usuario);
+                // El usuario puede aprobar TODAS sus condiciones pendientes en
+                // un clic, sin que el nivel de otra matriz bloquee el botón.
+                if (disponibles.length) {
+                    ctx.form.addButton({
+                        id: 'custpage_fut_aprobar', label: 'Aprobar',
+                        functionName: 'futAprobar(' + Number(rec.id) + ')'
+                    });
+                    // Rechazar sigue sujeto a la primera etapa pendiente.
+                    // No ampliar silenciosamente los permisos de rechazo.
+                    if (next && !next.blocked && next.users.includes(usuario)) {
+                        ctx.form.addButton({
+                            id: 'custpage_fut_rechazar', label: 'Rechazar',
+                            functionName: 'futRechazar(' + Number(rec.id) + ')'
+                        });
+                    }
+                }
                 if (next && next.blocked) {
                     ctx.form.addPageInitMessage({
                         type: message.Type.WARNING,
                         title: hist.state === 'rejected' ? 'Edición pendiente' :
                             'Configuración de aprobación pendiente',
                         message: next.reason,
-                        duration: 10000
+                        duration: 0
                     });
-                } else if (next && next.users.includes(String(runtime.getCurrentUser().id))) {
-                    ctx.form.addButton({
-                        id: 'custpage_fut_aprobar', label: 'Aprobar',
-                        functionName: 'futAprobar(' + Number(rec.id) + ')'
+                    log.error({title: 'FUT MATRIZ SIN APROBADORES VÁLIDOS',
+                        details: JSON.stringify({orden: rec.id,
+                            etapa: next.rule && next.rule.name,
+                            motivo: next.reason})});
+                } else if (next && !next.blocked && !next.users.includes(usuario) &&
+                    !disponibles.length) {
+                    ctx.form.addPageInitMessage({
+                        type: message.Type.INFORMATION,
+                        title: 'Aprobación pendiente de otro aprobador o nivel',
+                        message: 'La siguiente autorización corresponde a ' +
+                            next.rule.name + ', nivel ' + next.level + '. ' +
+                            'Su usuario no está asignado a ninguna etapa pendiente ' +
+                            'de esta orden.',
+                        duration: 0
                     });
-                    ctx.form.addButton({
-                        id: 'custpage_fut_rechazar', label: 'Rechazar',
-                        functionName: 'futRechazar(' + Number(rec.id) + ')'
+                    log.audit({title: 'FUT NIVEL PENDIENTE SIN ACCESO DEL USUARIO',
+                        details: JSON.stringify({orden: rec.id,
+                            condicion: next.rule.code,
+                            nivel: next.level, usuario})});
+                } else if (!next && M.checked(rec).length) {
+                    ctx.form.addPageInitMessage({
+                        type: message.Type.WARNING,
+                        title: 'Revisar historial de aprobaciones',
+                        message: 'La orden sigue pendiente, pero el motor no ' +
+                            'encontró otra etapa por autorizar. Revise el historial ' +
+                            'FUT y los despliegues antes de intentar otra acción.',
+                        duration: 0
                     });
                 }
             }
