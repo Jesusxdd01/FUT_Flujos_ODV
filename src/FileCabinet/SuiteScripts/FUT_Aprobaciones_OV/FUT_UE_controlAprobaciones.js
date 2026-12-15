@@ -27,7 +27,7 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
     }
 
     function aprobacionGeneral(rec, cfg) {
-        if (!nonTender(rec)) return false;
+        if (!nonTender(rec) || excluido(rec, cfg)) return false;
         if (!controlled(rec, cfg)) return true;
         // PRIORIDAD ABSOLUTA: cliente con ambos valores BASE nunca solicita
         // aprobación, incluso si otros checks comerciales están encendidos.
@@ -62,15 +62,6 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
     }
 
 
-    function nativeBlocked(rec) {
-        const tranid = value(rec, 'tranid') || rec.id || '';
-        throw error.create({
-            name: 'APROBACION_COMERCIAL_REQUERIDA', notifyOff: true,
-            message: 'La orden ' + tranid + ' requiere aprobación comercial. ' +
-                'No es posible autorizarla desde esta lista. ' +
-                'Abra la orden y utilice el botón Aprobar.'
-        });
-    }
     function closedBlocked() {
         C.fail('Esta orden de venta está cerrada definitivamente. ' +
             'No es posible editarla, aprobarla, reabrirla ni eliminarla.');
@@ -114,6 +105,27 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
 
     function excluido(rec, cfg) {
         return cfg.excluded.includes(String(value(rec, 'customform') || ''));
+    }
+
+    // Los formularios excluidos NO usan aprobaciones FUT ni matrices.
+    // Conservar las licitaciones en su flujo independiente.
+    function exentoPorFormulario(rec, cfg) {
+        return nonTender(rec) && excluido(rec, cfg);
+    }
+
+    function liberarPorFormularioExcluido(rec, h, cfg) {
+        h.state = 'approved';
+        delete h.generalApproval;
+        delete h.baseExemption;
+        h.formExemption = {
+            form: String(value(rec, 'customform') || ''),
+            at: new Date().toISOString(),
+            reason: 'FORMULARIO_EXCLUIDO'
+        };
+        M.writeHistory(rec, h);
+        rec.setValue({fieldId: 'orderstatus', value: 'B'});
+        rec.setValue({fieldId: F.next, value: []});
+        rec.setValue({fieldId: F.level, value: null});
     }
 
     function validarCambioClienteMostrador(ctx, anterior, cfg) {
@@ -170,6 +182,32 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             // La comprobación definitiva protege también el cambio simultáneo
             // de formulario y cliente en beforeSubmit.
             if (excluido(rec, cfg)) {
+                // Sólo inmovilizar el cliente cuando el ORIGINAL guardado
+                // cumple la regla protegida lockTerms + lockPrice.
+                // El beforeSubmit conserva el bloqueo para REST, CSV, XEDIT,
+                // formularios cambiados en la edición y otros accesos.
+                try {
+                    const cliente = ctx.form.getField({id: 'entity'});
+                    if (cliente) {
+                        cliente.updateDisplayType({
+                            displayType: serverWidget.FieldDisplayType.DISABLED
+                        });
+                    } else {
+                        log.error({
+                            title: 'FUT: campo Cliente no encontrado en formulario',
+                            details: 'No se pudo deshabilitar entity en OV ' + rec.id +
+                                '. La validación de beforeSubmit continúa activa.'
+                        });
+                    }
+                } catch (e) {
+                    // No impedir abrir la OV por una variante del formulario.
+                    // El Client Script intenta reforzar el bloqueo visual,
+                    // y beforeSubmit siempre valida el cambio de cliente.
+                    log.error({
+                        title: 'FUT: no se pudo deshabilitar Cliente en beforeLoad',
+                        details: String(e.message || e)
+                    });
+                }
                 ctx.form.addPageInitMessage({
                     type: message.Type.WARNING,
                     title: 'No es posible modificar el cliente',
@@ -208,6 +246,25 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             // El botón Editar no puede eliminarse de forma soportada desde
             // SuiteScript. beforeSubmit impide guardar modificaciones.
             try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
+            return;
+        }
+        if (exentoPorFormulario(rec, cfg)) {
+            // Sin botón de aprobación FUT ni de aprobación nativa.
+            // Las OV antiguas en A se regularizan al editar y guardar.
+            try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
+            if (String(value(rec, 'orderstatus') || '') === 'A') {
+                const h = M.readHistory(rec);
+                if (h.state !== 'rejected' && h.state !== 'closed') {
+                    ctx.form.addPageInitMessage({
+                        type: message.Type.INFORMATION,
+                        title: 'Formulario excluido de aprobaciones',
+                        message: 'Esta orden pertenece a un formulario sin aprobaciones FUT. ' +
+                            'Para actualizar una orden anterior que quedó pendiente, ' +
+                            'ábrala en edición y guárdela.',
+                        duration: 0
+                    });
+                }
+            }
             return;
         }
         const baseExento = exentoPorBase(rec, cfg);
@@ -272,6 +329,12 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         const old = ctx.oldRecord;
         const event = ctx.type;
 
+        // APROBACIÓN / RECHAZO NATIVOS (incluida la aprobación masiva):
+        // FUT no impone filtros de formulario, matrices, historial ni cierre.
+        // Se deja a NetSuite validar los permisos y reglas estándar.
+        // IMPORTANTE: también aplica a la acción nativa individual, cuando exista.
+        if (is(ctx, 'APPROVE') || is(ctx, 'REJECT')) return;
+
         // El candado FUT se verifica ANTES de la configuración, formulario y
         // validaciones ordinarias para proteger todas las rutas de edición.
         // XEDIT entrega registros parciales: se consulta el registro persistido.
@@ -309,13 +372,6 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             return;
         }
 
-        if (is(ctx, 'APPROVE') || is(ctx, 'REJECT')) {
-            const base = prior || old || rec;
-            // No se permite omitir el historial FUT mediante la aprobación nativa.
-            if (aprobacionGeneral(base, cfg) ||
-                (controlled(base, cfg) && M.checked(base).length)) nativeBlocked(base);
-            return;
-        }
         if (is(ctx, 'XEDIT')) {
             const stored = prior || loadCurrent(rec.id);
             if (aprobacionGeneral(stored, cfg) &&
@@ -355,6 +411,42 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             'No se permite cambiar esta orden a un formulario fuera del proceso de autorización ' +
             'mediante edición ordinaria. Consulte al administrador.');
         const create = is(ctx, 'CREATE');
+
+        // PRIORIDAD PARA FORMULARIOS EXCLUIDOS:
+        // crear/guardar sin aprobación general ni matrices, cualquiera que sea
+        // el cliente y aunque existan checks comerciales activos.
+        // No modificar OV ya liberadas ni estados logísticos posteriores.
+        if (exentoPorFormulario(rec, cfg)) {
+            const nuevoEstado = String(value(rec, 'orderstatus') || '');
+            const estadoAnterior = prior ? String(value(prior, 'orderstatus') || '') : '';
+            const requiereLiberar = create || nuevoEstado === 'A' ||
+                (estadoAnterior === 'A' && nuevoEstado === 'B');
+            if (requiereLiberar) {
+                const anterior = create ? M.blankHistory() : M.readHistory(prior || rec);
+                // Preservar explícitamente los rechazos y cierres anteriores.
+                // Un cambio de política no reabre ni autoriza esas OV de oficio.
+                if (!create && ['rejected', 'closed'].includes(anterior.state)) {
+                    if (estadoAnterior === 'A' && nuevoEstado === 'B') {
+                        C.fail('La OV tiene historial de rechazo o cierre. ' +
+                            'No se libera automáticamente; solicite revisión administrativa.');
+                    }
+                    return;
+                }
+                const h = M.resetApprovals(rec, anterior, create);
+                liberarPorFormularioExcluido(rec, h, cfg);
+                log.audit({title: 'FUT FORMULARIO EXCLUIDO - DIRECTO FULFILLMENT',
+                    details: JSON.stringify({
+                        orden: rec.id || null,
+                        form: String(value(rec, 'customform') || ''),
+                        estadoAnterior,
+                        estadoNuevo: 'B',
+                        ciclo: h.cycle,
+                        evento: event
+                    })
+                });
+            }
+            return;
+        }
 
         // Las OV fuera de las matrices se crean pendientes, aunque tengan checks activos.
         if (create && !nowInit) {

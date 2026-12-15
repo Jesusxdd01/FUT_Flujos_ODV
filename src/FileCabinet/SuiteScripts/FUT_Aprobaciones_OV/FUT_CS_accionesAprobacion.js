@@ -1,7 +1,8 @@
 /**
  * @NApiVersion 2.1
  * @NScriptType ClientScript
- * FUT | Botones de aprobación, rechazo y cierre definitivo en modo vista
+ * FUT | Botones de aprobación, rechazo y cierre definitivo en modo VIEW.
+ * Se adjunta mediante form.clientScriptModulePath (no despliegue global).
  */
 define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     const scriptId = 'customscript_fut_sl_ordenAprob';
@@ -34,16 +35,52 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
         return formularios.includes(formOriginal) || formularios.includes(formActual);
     }
 
+    function bloqueoVisualAplicable(rec) {
+        // Los custpage_* sólo existen si el cliente ORIGINAL guardado
+        // cumple lockTerms + lockPrice, comprobado por el User Event.
+        const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
+        if (!original) return false;
+        const forms = str(valorSeguro(rec, 'custpage_fut_forms_excluidos'))
+            .split(/[\s,;]+/).filter(Boolean);
+        const formOriginal = str(valorSeguro(rec, 'custpage_fut_form_original'));
+        const formActual = str(valorSeguro(rec, 'customform'));
+        // Si el formulario ANTERIOR era excluido, no permitir esquivar el
+        // bloqueo cambiando de formulario antes de cambiar de cliente.
+        return forms.includes(formOriginal) || forms.includes(formActual);
+    }
+
+    function actualizarBloqueoVisual(rec) {
+        // La deshabilitación es únicamente de interfaz; beforeSubmit
+        // siempre es la autoridad, incluso en Web Services y XEDIT.
+        const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
+        if (!original) return;
+        try {
+            const campo = rec.getField({fieldId: 'entity'});
+            if (campo) campo.isDisabled = bloqueoVisualAplicable(rec);
+        } catch (e) {
+            // En algunas variantes de formulario NetSuite no expone el campo.
+            // La validación server-side continúa vigente.
+        }
+    }
+
     function fieldChanged(context) {
-        // Aviso anticipado: el servidor volverá a verificar antes de guardar.
         if (context.fieldId !== 'entity' && context.fieldId !== 'customform') return;
+        if (context.fieldId === 'customform') {
+            // Incluye el caso: formulario común -> formulario excluido
+            // en la misma pantalla de edición.
+            actualizarBloqueoVisual(context.currentRecord);
+        }
+        // Aviso anticipado: el servidor volverá a verificar antes de guardar.
         if (!clienteProtegidoModificado(context.currentRecord)) return;
+        actualizarBloqueoVisual(context.currentRecord);
         dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_MOSTRADOR});
     }
 
     function saveRecord(context) {
         // Impide el guardado desde la interfaz, sin consultar nuevamente NetSuite.
+        // El User Event es la autoridad para cambios por otras vías.
         if (!clienteProtegidoModificado(context.currentRecord)) return true;
+        actualizarBloqueoVisual(context.currentRecord);
         dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_MOSTRADOR});
         return false;
     }
@@ -106,7 +143,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     function futCerrar(id) {
         if (busy) return;
         // La advertencia y confirmación se muestran desde la propia OV.
-        // Aceptar abre el formulario de motivo
+        // Aceptar abre el formulario de motivo; todavía NO cierra la orden.
         dialog.confirm({
             title: 'Atención: cierre definitivo',
             message: 'Esta orden de venta se cerrará definitivamente una vez que ' +
@@ -123,7 +160,9 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
         }));
     }
     function pageInit(context) {
-
+        // El cliente protegido queda deshabilitado al abrir en EDIT si
+        // el formulario original o actual está excluido.
+        actualizarBloqueoVisual(context.currentRecord);
     }
     return {pageInit, fieldChanged, saveRecord, futAprobar, futRechazar, futCerrar};
 });

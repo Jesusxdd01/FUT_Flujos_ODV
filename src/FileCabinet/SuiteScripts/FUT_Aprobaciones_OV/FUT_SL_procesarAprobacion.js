@@ -21,6 +21,13 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     const val = (rec, id) => rec.getValue({fieldId: id});
     const uid = () => String(runtime.getCurrentUser().id);
 
+    // Los formularios excluidos no requieren aprobación; el User Event
+    // los libera a Pendiente de fulfillment al crear o guardar.
+    function exentoPorFormulario(rec, cfg) {
+        return !M.isOn(val(rec, 'custbody_licitacion')) &&
+            cfg.excluded.includes(String(val(rec, 'customform') || ''));
+    }
+
     // Ruta independiente de las matrices.
     function exentoPorBase(rec, cfg) {
         return !M.isOn(val(rec, 'custbody_licitacion')) &&
@@ -29,7 +36,8 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     }
 
     function aprobacionGeneral(rec, cfg) {
-        if (M.isOn(val(rec, 'custbody_licitacion'))) return false;
+        if (M.isOn(val(rec, 'custbody_licitacion')) ||
+            exentoPorFormulario(rec, cfg)) return false;
         if (!C.applies(rec, cfg, 'initial')) return true;
         if (exentoPorBase(rec, cfg)) return false;
         return M.checked(rec).length === 0;
@@ -86,6 +94,11 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     }
 
     function ensureAllowed(rec, cfg) {
+        if (exentoPorFormulario(rec, cfg)) {
+            C.fail('Este formulario está excluido de aprobaciones FUT. ' +
+                'No es necesario aprobarlo; guarde la orden en edición ' +
+                'si todavía aparece pendiente por una versión anterior.');
+        }
         if (exentoPorBase(rec, cfg)) {
             C.fail('El cliente coincide con los términos y nivel de precio base. ' +
                 'La OV está exenta de matrices; guarde la OV en edición ' +
@@ -206,6 +219,10 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
     function processApproval(id, action, reasonId) {
         const cfg = C.get();
         const rec = load(id);
+        if (exentoPorFormulario(rec, cfg)) {
+            C.fail('Este formulario está excluido del flujo FUT. ' +
+                'No requiere aprobación o rechazo; guarde la orden si está pendiente.');
+        }
         if (action !== 'close' && exentoPorBase(rec, cfg)) {
             C.fail('La OV está exenta de aprobación comercial por el perfil base del cliente.');
         }
