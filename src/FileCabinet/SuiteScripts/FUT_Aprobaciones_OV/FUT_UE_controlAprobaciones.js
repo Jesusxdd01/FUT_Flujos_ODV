@@ -248,6 +248,27 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
             return;
         }
+        // Cierre FUT: evaluar DESDE VIEW, incluso cuando la OV ya fue surtida,
+        // facturada o tiene formulario excluido. No cambiar las aprobaciones.
+        // La elegibilidad se revalida en GET, POST y beforeSubmit.
+        let cierreDisponible = false;
+        try {
+            const assessment = Close.assess(rec, cfg);
+            cierreDisponible = Close.usuarioPuedeCerrar(
+                rec, cfg, runtime.getCurrentUser().id, assessment);
+        } catch (e) {
+            log.audit({title: 'FUT CIERRE NO ELEGIBLE', details: JSON.stringify({
+                orden:rec.id, motivo:String(e.message || e)})});
+        }
+        if (cierreDisponible) {
+            ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
+            ctx.form.addButton({
+                id:'custpage_fut_cerrar', label:'Cerrar',
+                functionName:'futCerrar(' + Number(rec.id) + ')'
+            });
+            // El botón abre las validaciones aunque exista un pendiente;
+            // el POST no permite cerrar hasta resolverlo.
+        }
         if (exentoPorFormulario(rec, cfg)) {
             // Sin botón de aprobación FUT ni de aprobación nativa.
             // Las OV antiguas en A se regularizan al editar y guardar.
@@ -342,23 +363,6 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 }
             }
         }
-        if (!aplica) return;
-        // Botón al final únicamente si no ha comenzado surtido o facturación.
-        // La validación se vuelve a ejecutar al abrir y enviar el Suitelet.
-        let cierreDisponible = false;
-        try {
-            Close.validate(rec, cfg);
-            cierreDisponible = Close.usuarioPuedeCerrar(
-                rec, cfg, runtime.getCurrentUser().id);
-        }
-        catch (e) { log.audit({title: 'Cierre no disponible',
-            details: JSON.stringify({orden: rec.id, motivo: String(e.message || e)})}); }
-        if (cierreDisponible) {
-            ctx.form.addButton({
-                id: 'custpage_fut_cerrar', label: 'Cerrar',
-                functionName: 'futCerrar(' + Number(rec.id) + ')'
-            });
-        }
     }
 
     function beforeSubmit(ctx) {
@@ -397,15 +401,32 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         const cfg = C.get();
         validarCambioClienteMostrador(ctx, prior, cfg);
         if (Close.isClosed(rec)) {
-            // Sólo el Suitelet puede ejecutar la transición FALSE -> TRUE.
-            if (!is(ctx, 'EDIT') || runtime.executionContext !== runtime.ContextType.SUITELET) {
-                C.fail('El cierre definitivo debe realizarse desde el botón ' +
-                    'Cerrar de la orden de venta.');
+            if (!is(ctx, 'EDIT') || runtime.executionContext !== runtime.ContextType.SUITELET)
+                C.fail('El cierre definitivo debe realizarse desde el botón Cerrar de la OV.');
+            if (!prior) C.fail('No es posible verificar el estado anterior del cierre.');
+            const hCierre = M.readHistory(rec);
+            const datosCierre = hCierre.futClosure;
+            if (hCierre.state !== 'closed' || !datosCierre ||
+                !datosCierre.mode || !datosCierre.reasonId || !datosCierre.by)
+                C.fail('Se requiere motivo, usuario y modalidad de cierre verificada.');
+            if (datosCierre.mode === Close.MODES.BEFORE_APPROVAL) {
+                // Conserva íntegro el cierre FUT previo a la aprobación.
+                const a=Close.validate(prior, cfg);
+                Close.exigirAprobador(prior, cfg,
+                    runtime.getCurrentUser().id, a);
+                return;
             }
-            // Revalidar incluso si otra Suitelet intentara marcar el candado.
-            if (!prior) C.fail('No se pudo verificar el estado anterior de la orden.');
-            Close.exigirAprobador(prior, cfg, runtime.getCurrentUser().id);
-            Close.validate(prior, cfg);
+            // Segunda etapa: solo se permite colocar candado FUT cuando
+            // NetSuite YA persistió el estado Closed (H) y todas las líneas
+            // están cerradas. Ninguna modificación directa de orderstatus.
+            Close.verifyNativeClosed(prior);
+            Close.exigirAprobador(prior, cfg,
+                runtime.getCurrentUser().id,
+                {mode:Close.MODES.RECONCILE});
+            if (datosCierre.nativeConfirmed !== true)
+                C.fail('Falta la confirmación de estado nativo Closed.');
+            if (datosCierre.financialReviewed !== true)
+                C.fail('Falta la confirmación de revisión financiera.');
             return;
         }
 

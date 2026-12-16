@@ -126,8 +126,8 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
         let next = null;
         let assessment = null;
         if (closing) {
-            Close.exigirAprobador(rec, cfg, uid());
-            assessment = Close.validate(rec, cfg);
+            assessment = Close.assess(rec, cfg);
+            Close.exigirAprobador(rec, cfg, uid(), assessment);
         } else {
             ensureAllowed(rec, cfg);
             next = M.nextStage(rec, cfg, M.readHistory(rec));
@@ -164,20 +164,58 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
         reason.isMandatory = true;
 
         if (closing) {
-            // Se conserva el indicador como campo oculto para que el POST
-            // no se procese por accidente sin recorrer el formulario.
-            const confirmation = form.addField({
-                id: 'custpage_confirmacion',
-                label: 'Confirmación previa',
-                type: ui.FieldType.TEXT
-            });
-            confirmation.updateDisplayType({
-                displayType: ui.FieldDisplayType.HIDDEN
-            });
-            confirmation.defaultValue = 'T';
+            const modo = form.addField({id:'custpage_modalidad_cierre',
+                label:'Modalidad de cierre FUT',type:ui.FieldType.TEXT});
+            modo.updateDisplayType({displayType:ui.FieldDisplayType.INLINE});
+            modo.defaultValue = assessment.mode === Close.MODES.BEFORE_APPROVAL
+                ? 'Cierre administrativo antes de aprobación (sin Closed nativo)'
+                : assessment.mode === Close.MODES.RECONCILE
+                    ? 'Completar cierre FUT sobre OV ya nativamente Closed'
+                    : 'Cerrar nativamente TODAS las líneas de la OV';
+            const resumen = form.addField({id:'custpage_resumen_cierre',
+                label:'Situación operativa',type:ui.FieldType.TEXTAREA});
+            resumen.updateDisplayType({displayType:ui.FieldDisplayType.INLINE});
+            resumen.defaultValue=String(assessment.summary||'')+
+                '\nCantidad ordenada: '+assessment.totals.ordered+
+                ' | Surtida: '+assessment.totals.fulfilled+
+                ' | Facturada: '+assessment.totals.billed+
+                ' | Sin surtir: '+assessment.totals.remaining;
+            const modoOculto = form.addField({id:'custpage_modo_original',
+                label:'Modo al abrir',type:ui.FieldType.TEXT});
+            modoOculto.updateDisplayType({displayType:ui.FieldDisplayType.HIDDEN});
+            modoOculto.defaultValue=assessment.mode;
+            const confirmation=form.addField({id:'custpage_confirmacion',
+                label:'Confirmación previa',type:ui.FieldType.TEXT});
+            confirmation.updateDisplayType({displayType:ui.FieldDisplayType.HIDDEN});
+            confirmation.defaultValue='T';
+            if (assessment.blockers.length) {
+                const issues=form.addField({id:'custpage_bloqueos_cierre',
+                    label:'No es posible cerrar hasta resolver lo siguiente',
+                    type:ui.FieldType.TEXTAREA});
+                issues.updateDisplayType({displayType:ui.FieldDisplayType.INLINE});
+                issues.defaultValue=assessment.blockers.join('\n');
+            }
+            if (assessment.mode!==Close.MODES.BEFORE_APPROVAL) {
+                const fin=form.addField({id:'custpage_conciliacion',
+                    label:'Confirmo que se resolvió toda obligación financiera; ' +
+                        'no habrá facturas ni surtidos adicionales desde esta OV',
+                    type:ui.FieldType.CHECKBOX});
+                fin.defaultValue='F';
+                const warning=form.addField({id:'custpage_advertencia_financiera',
+                    label:'Advertencia',type:ui.FieldType.TEXTAREA});
+                warning.updateDisplayType({displayType:ui.FieldDisplayType.INLINE});
+                warning.defaultValue='CERRAR NATIVAMENTE elimina esta OV de las colas de ' +
+                    'surtido y facturación. Las devoluciones no sustituyen ' +
+                    'la conciliación contable. El sistema no crea facturas, ' +
+                    'notas de crédito ni reembolsos. Si NetSuite no confirma ' +
+                    'el estado Closed, no se registrará el cierre FUT; ' +
+                    'las líneas podrían haber quedado cerradas y requerir revisión.';
+            }
         }
-        form.addSubmitButton({label: closing
-            ? 'Confirmar cierre definitivo' : 'Confirmar rechazo'});
+        if (!closing || !assessment.blockers.length) {
+            form.addSubmitButton({label: closing
+                ? 'Confirmar cierre nativo y FUT' : 'Confirmar rechazo'});
+        }
         ctx.response.writePage(form);
     }
 
@@ -295,97 +333,137 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
         return result;
     }
 
-    // CIERRE: confirmar flujo previo, validar, guardar OV y registrar evento.
-    function processClose(id, reasonId, confirmed) {
-        if (!M.isOn(confirmed)) {
-            C.fail('El cierre debe iniciarse desde el botón Cerrar. ' +
-                'La orden permanece sin cambios.');
+    // CIERRE FUT — dos etapas para no afirmar Closed sin verificar NetSuite.
+    function processClose(id, reasonId, confirmed, expectedMode, financeConfirmed) {
+        if (!M.isOn(confirmed))
+            C.fail('Inicie el cierre desde el botón Cerrar.');
+        const motivo=motivoActivo(reasonId);
+        const cfg=C.get();
+        const rec=load(id);
+        const assessment=Close.validate(rec,cfg);
+        Close.exigirAprobador(rec,cfg,uid(),assessment);
+        if(String(expectedMode||'')!==assessment.mode)
+            C.fail('La operación cambió desde que abrió el cierre. Actualice.');
+        if(assessment.mode!==Close.MODES.BEFORE_APPROVAL &&
+            !M.isOn(financeConfirmed))
+            C.fail('Debe confirmar la revisión financiera y que no habrá más ' +
+                'surtidos ni facturación desde esta orden.');
+        const usuario=uid();
+        const beforeHistory=M.readHistory(rec);
+        const estadoAnterior=String(val(rec,'orderstatus')||'')+'/'+beforeHistory.state;
+        let updated=rec;
+        let saved=Number(id);
+        let nativeStatus=String(val(rec,'orderstatus')||'');
+        const administrative=assessment.mode===Close.MODES.BEFORE_APPROVAL;
+        if(assessment.nativeLineClose) {
+            // PASO 1: cerrar TODAS las líneas sin activar candado FUT.
+            Close.applyNative(rec,assessment);
+            saved=rec.save({enableSourcing:false,ignoreMandatoryFields:false});
+            updated=load(saved);
+            // NetSuite calcula el estado, no se escribe orderstatus='H'.
+            // Si no es H, se detiene ANTES de marcar cierre FUT.
+            try {
+                Close.verifyNativeClosed(updated);
+            } catch(e) {
+                log.error({title:'FUT CIERRE NATIVO NO CONFIRMADO',
+                    details:JSON.stringify({orden:saved,
+                        estado:val(updated,'orderstatus'),
+                        motivo:String(e.message||e)})});
+                C.fail('Se guardó la solicitud de cierre de líneas, pero NetSuite ' +
+                    'no confirmó Closed. No se aplicó el candado ni se registró ' +
+                    'cierre exitoso FUT. Revise la OV antes de repetir. Detalle: ' +
+                    String(e.message||e));
+            }
+            nativeStatus='H';
+        } else if(assessment.mode===Close.MODES.RECONCILE) {
+            Close.verifyNativeClosed(rec);
+            nativeStatus='H';
+        } else {
+            // Cierre original de A: excepcionalmente solo administrativo.
+            Close.apply(rec,assessment);
         }
-        const motivo = motivoActivo(reasonId);
-        const cfg = C.get();
-        const rec = load(id);
-        // Verificar de nuevo en POST: el usuario puede haber salido de la
-        // matriz después de abrir el formulario de motivo.
-        Close.exigirAprobador(rec, cfg, uid());
-        const evaluation = Close.validate(rec, cfg);
-        const beforeHistory = M.readHistory(rec);
-        const estadoAnterior = String(val(rec, 'orderstatus') || '') +
-            '/' + beforeHistory.state;
-        const usuario = uid();
-        // Elegir la última matriz que intervino ANTES de cambiar el estado
-        // a closed. No enviar a todas las matrices históricas.
-        const ultima = N.ultimaMatriz(rec, cfg, beforeHistory);
-        if (ultima) {
-            ultima.detalle = 'La orden fue cerrada definitivamente. Motivo: ' +
-                motivo.nombre + '.';
+        // PASO 2: si es cierre nativo, solo se llega aquí cuando la OV es H.
+        let ultima=null;
+        try {ultima=N.ultimaMatriz(updated,cfg,beforeHistory);} catch(e) {
+            log.audit({title:'FUT CIERRE SIN MATRIZ',details:String(e.message||e)});
         }
-        const envios = ultima ? [ultima] : [];
-
-        Close.apply(rec, evaluation);
-        const updatedHistory = M.readHistory(rec);
-        updatedHistory.state = 'closed';
-        M.writeHistory(rec, updatedHistory);
-
-        // El guardado es único: si NetSuite no admite isclosed en alguna línea,
-        // rec.save falla y no se crea candado ni evento de cierre.
-        const saved = rec.save({enableSourcing: false, ignoreMandatoryFields: false});
-
-        // El estado de NetSuite puede cambiar a Closed tras cerrar las líneas.
-        let nativeStatus = evaluation.status;
-        try { nativeStatus = String(val(load(saved), 'orderstatus') || nativeStatus); }
-        catch (e) { log.error({title: 'FUT cierre - estado final no consultable',
-            details: String(e.message || e)}); }
-        const nativeWarning = evaluation.nativeLineClose && nativeStatus !== 'H';
-        if (nativeWarning) {
-            log.error({title: 'FUT CIERRE NATIVO INCOMPLETO',
-                details: 'La OV ' + saved + ' conserva estado ' + nativeStatus +
-                    ' después del cierre de líneas. Revisar estado y tipos de artículo.'});
+        if(ultima) ultima.detalle='Cierre FUT '+assessment.mode+'. Motivo: '+motivo.nombre+'.';
+        const envios=ultima?[ultima]:[];
+        const h=M.readHistory(updated);
+        h.state='closed';
+        h.futClosure={mode:assessment.mode,by:usuario,
+            at:new Date().toISOString(),reasonId:motivo.id,
+            nativeConfirmed:!administrative,
+            financialReviewed:!administrative && M.isOn(financeConfirmed),
+            ordered:assessment.totals.ordered,
+            fulfilled:assessment.totals.fulfilled,
+            billed:assessment.totals.billed,
+            remainder:assessment.totals.remaining,
+            returns:(assessment.rmas||[]).map(x=>({
+                id:x.id,number:x.number,status:x.status}))};
+        M.writeHistory(updated,h);
+        updated.setValue({fieldId:Close.LOCK,value:true});
+        let savedFinal;
+        try {savedFinal=updated.save({enableSourcing:false,ignoreMandatoryFields:false});}
+        catch(e) {
+            log.error({title:'FUT CIERRE NATIVO SIN BLOQUEO FINAL',
+                details:JSON.stringify({orden:saved,modo:assessment.mode,
+                    detalle:String(e.message||e)})});
+            C.fail((administrative?'No se pudo registrar el cierre FUT. ':
+                'NetSuite ya guardó Closed, pero NO se pudo registrar el candado FUT. ' +
+                'Vuelva a abrir la OV y use Cerrar para completar, o solicite soporte. ')+
+                'Detalle: '+String(e.message||e));
         }
-        const estadoNuevo = nativeStatus + '/closed';
-        const salida = H.registrarSeguro({
-            ordenId: saved, usuarioId: usuario, tipo: 'CIERRE',
-            ciclo: beforeHistory.cycle, motivoId: motivo.id,
-            detalle: 'Cierre definitivo. Motivo: ' + motivo.nombre +
-                '. Modalidad: ' + (evaluation.nativeLineClose
-                    ? 'Cierre de líneas y bloqueo definitivo de edición.'
-                    : 'Bloqueo definitivo. La orden permanece en estado pendiente ' +
-                      'de aprobación, sin posibilidad de autorizarla.'),
-            estadoAnterior, estadoNuevo, origen: 'SUITELET', envios,
-            clave: 'FUT_EVT_' + saved + '_CIERRE_C' + beforeHistory.cycle
-        });
-        if (salida.ok && envios.length) T.solicitar('CIERRE OV ' + saved);
-        log.audit({title: 'FUT CIERRE DEFINITIVO', details: JSON.stringify({
-            id: saved, usuario, motivo: motivo.nombre,
-            nativeLineClose: evaluation.nativeLineClose,
-            statusAnterior: evaluation.status, statusNuevo: nativeStatus,
-            historialRegistrado: salida.ok, cierreNativoPorRevisar: nativeWarning
-        })});
-        return {closed: true, nativeLineClose: evaluation.nativeLineClose,
-            historialPendiente: !salida.ok, nativeStatus,
-            cierreNativoPorRevisar: nativeWarning};
+        // Verificación final de ambas evidencias.
+        const finalRec=load(savedFinal);
+        if(!Close.isClosed(finalRec) ||
+            (!administrative && String(val(finalRec,'orderstatus')||'')!=='H')) {
+            log.error({title:'FUT CIERRE FINAL REQUIERE REVISION',
+                details:JSON.stringify({orden:savedFinal,
+                    status:val(finalRec,'orderstatus')})});
+            C.fail('El guardado final no confirmó conjuntamente el estado ' +
+                'nativo Closed y el candado FUT. Solicite revisión a soporte.');
+        }
+        nativeStatus=String(val(finalRec,'orderstatus')||'');
+        const detalle='Cierre FUT con motivo '+motivo.nombre+
+            '. Modalidad: '+assessment.mode+
+            '. Estado nativo: '+nativeStatus+
+            '. Pedido: '+assessment.totals.ordered+
+            ', surtido: '+assessment.totals.fulfilled+
+            ', facturado: '+assessment.totals.billed+
+            '. Devoluciones: '+(assessment.rmas||[]).map(x=>x.number).join(', ')+
+            '. Conciliación financiera: '+(M.isOn(financeConfirmed)?'confirmada':'no aplica')+'.';
+        const salida=H.registrarSeguro({ordenId:savedFinal,usuarioId:usuario,
+            tipo:'CIERRE',ciclo:h.cycle,motivoId:motivo.id,detalle,
+            estadoAnterior,estadoNuevo:nativeStatus+'/closed',
+            origen:'SUITELET',envios,
+            clave:'FUT_EVT_'+savedFinal+'_CIERRE_C'+h.cycle});
+        if(salida.ok && envios.length) T.solicitar('CIERRE OV '+savedFinal);
+        log.audit({title:'FUT CIERRE COMPLETADO',details:JSON.stringify({
+            orden:savedFinal,modo:assessment.mode,status:nativeStatus,
+            historial:salida.ok})});
+        return {closed:true,nativeStatus,administrative,
+            historialPendiente:!salida.ok,cierreNativoPorRevisar:false};
     }
 
-    function finishPopup(ctx, pending, action, operationalWarning) {
-        ctx.response.setHeader({name: 'Content-Type',
-            value: 'text/html; charset=UTF-8'});
-        const closing = action === 'close';
-        const title = closing ? 'Cierre' : 'Rechazo';
-        const msg = operationalWarning
-            ? 'La orden quedó bloqueada definitivamente, pero el cierre de ' +
-              'sus líneas no produjo el estado Cerrada. No intente procesarla; ' +
-              'solicite a soporte que revise la operación.'
+    function finishPopup(ctx, pending, action, operationalWarning, administrative) {
+        ctx.response.setHeader({name:'Content-Type',value:'text/html; charset=UTF-8'});
+        const closing=action==='close';
+        const msg=operationalWarning
+            ? 'El estado requiere revisión. No repita la operación.'
             : pending
-            ? title + ' guardado correctamente, pero no se pudo registrar ' +
-              'el historial. Avise a soporte y no repita la acción.'
-            : closing ? 'Cierre definitivo registrado. Esta orden ya no ' +
-              'puede modificarse ni aprobarse.'
-            : 'Rechazo registrado correctamente. Puede cerrar esta ventana.';
-        ctx.response.write('<!doctype html><html><head><meta charset="utf-8"></head>' +
-            '<body style="font:14px Arial,sans-serif;padding:22px">' +
-            '<p>' + msg + '</p>' +
-            '<script>if(window.opener&&!window.opener.closed){' +
-            'window.opener.location.reload();}' +
-            ((pending || operationalWarning) ? '' : 'window.close();') +
+                ? 'La operación se guardó, pero falló su historial. Avise a soporte.'
+                : closing
+                    ? administrative
+                        ? 'Se registró el cierre administrativo FUT. La OV previa ' +
+                            'a aprobación no cambia a Closed nativo.'
+                        : 'Cierre completado. NetSuite confirmó el estado nativo ' +
+                            'Closed y FUT registró el cierre definitivo.'
+                    : 'Rechazo registrado. Puede cerrar esta ventana.';
+        ctx.response.write('<!doctype html><html><head><meta charset="utf-8"></head>'+
+            '<body style="font:14px Arial,sans-serif;padding:22px"><p>'+msg+'</p>'+
+            '<script>if(window.opener&&!window.opener.closed){window.opener.location.reload();}'+
+            (pending||operationalWarning?'':'window.close();')+
             '</script></body></html>');
     }
 
@@ -412,7 +490,9 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
                 action: request.parameters.custpage_accion || 'reject',
                 so: request.parameters.custpage_orden,
                 reasonId: request.parameters.custpage_motivo_id,
-                confirmed: request.parameters.custpage_confirmacion
+                confirmed: request.parameters.custpage_confirmacion,
+                expectedMode: request.parameters.custpage_modo_original,
+                financeConfirmed: request.parameters.custpage_conciliacion
             };
         }
         const action = String(data.action || '').toLowerCase();
@@ -424,7 +504,8 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
         }
         const id = soId(data.so);
         const result = action === 'close'
-            ? processClose(id, data.reasonId, data.confirmed)
+            ? processClose(id, data.reasonId, data.confirmed,
+                data.expectedMode, data.financeConfirmed)
             : processApproval(id, action, data.reasonId);
 
         if (isJson) {
@@ -433,7 +514,7 @@ define(['N/record', 'N/runtime', 'N/ui/serverWidget', 'N/log', 'N/search',
             ctx.response.write(JSON.stringify({ok: true, result}));
         } else {
             finishPopup(ctx, result.historialPendiente, action,
-                !!result.cierreNativoPorRevisar);
+                !!result.cierreNativoPorRevisar, !!result.administrative);
         }
     }
     return {onRequest};
