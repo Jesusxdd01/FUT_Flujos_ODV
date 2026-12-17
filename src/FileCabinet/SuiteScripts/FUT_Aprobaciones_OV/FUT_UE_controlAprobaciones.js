@@ -128,6 +128,70 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         rec.setValue({fieldId: F.level, value: null});
     }
 
+    // DIAGNOSTICO TEMPORAL FUT ODV (2026-12-16).
+    // Sólo CREATE de formularios iniciales o excluidos. No modifica campos,
+    // no provoca otros guardados ni registra nombres o importes de la OV.
+    function auditarLiberacionDirecta(ctx, rec, cfg, momento, info) {
+        if (!is(ctx, 'CREATE')) return;
+        try {
+            const form = String(value(rec, 'customform') || '');
+            const formularioExcluido = cfg.excluded.includes(form);
+            const formularioInicial = cfg.initial.includes(form);
+            if (!formularioExcluido && !formularioInicial) return;
+
+            let h = {};
+            let historialLegible = true;
+            try {
+                const raw = value(rec, F.history);
+                h = raw ? JSON.parse(String(raw)) : {};
+            } catch (e) { historialLegible = false; }
+
+            const exencionFormulario = !!h.formExemption;
+            const exencionBase = !!h.baseExemption;
+            const debeEstarEnB = exencionFormulario || exencionBase;
+            const estado = String(value(rec, 'orderstatus') || '');
+            const alerta = debeEstarEnB && estado !== 'B';
+            const detalle = {
+                version: 'FUT_DIAG_DIRECTO_20261216',
+                momento,
+                ordenId: rec.id || null,
+                numeroOV: String(value(rec, 'tranid') || ''),
+                usuarioId: String(runtime.getCurrentUser().id),
+                contexto: String(runtime.executionContext || ''),
+                formularioId: form,
+                formularioInicial,
+                formularioExcluido,
+                licitacion: M.isOn(value(rec, 'custbody_licitacion')),
+                clienteId: String(value(rec, 'entity') || ''),
+                terminoBaseConfigurado: String(cfg.baseTerms || ''),
+                precioBaseConfigurado: String(cfg.basePrice || ''),
+                terminoClienteEvaluado: info && info.terminosCliente || null,
+                precioClienteEvaluado: info && info.precioCliente || null,
+                coincidePerfilBase: info && typeof info.coincideBase === 'boolean'
+                    ? info.coincideBase : null,
+                estadoOV: estado,
+                estadoHistorial: h.state || null,
+                ciclo: h.cycle || null,
+                exencionFormulario,
+                exencionBase,
+                historialLegible,
+                resultado: alerta ? 'ALERTA_EXENTO_PERO_NO_B' :
+                    (debeEstarEnB ? 'EXENTO_B' : 'SIN_EXENCION'),
+                nota: momento === 'DESPUES_GUARDAR'
+                    ? 'Lectura de afterSubmit; otro script/workflow posterior puede cambiar el estado.'
+                    : undefined
+            };
+            log.audit({
+                title: 'FUT_DIAG_DIRECTO_' + momento + (alerta ? '_ALERTA' : ''),
+                details: JSON.stringify(detalle)
+            });
+        } catch (e) {
+            // El diagnóstico nunca debe bloquear una transacción de venta.
+            log.error({title: 'FUT_DIAG_DIRECTO_LOG_ERROR',
+                details: String(e.message || e)});
+        }
+    }
+
     function validarCambioClienteMostrador(ctx, anterior, cfg) {
         // CREATE no tiene cliente previamente guardado: no aplica la restricción.
         if (!anterior || !(is(ctx, 'EDIT') || is(ctx, 'XEDIT'))) return;
@@ -248,9 +312,10 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
             return;
         }
-        // Cierre FUT: evaluar DESDE VIEW, incluso cuando la OV ya fue surtida,
-        // facturada o tiene formulario excluido. No cambiar las aprobaciones.
-        // La elegibilidad se revalida en GET, POST y beforeSubmit.
+        // CIERRE SANDBOX (15-dic-2026): conservar el flujo de cierre nativo
+        // para OV sin operar, surtidas y devueltas. La validación definitiva
+        // se realiza también en el Suitelet y antes del guardado.
+        // Independiente de la conciliación de estados de aprobación.
         let cierreDisponible = false;
         try {
             const assessment = Close.assess(rec, cfg);
@@ -258,16 +323,14 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 rec, cfg, runtime.getCurrentUser().id, assessment);
         } catch (e) {
             log.audit({title: 'FUT CIERRE NO ELEGIBLE', details: JSON.stringify({
-                orden:rec.id, motivo:String(e.message || e)})});
+                orden: rec.id, motivo: String(e.message || e)})});
         }
         if (cierreDisponible) {
             ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
             ctx.form.addButton({
-                id:'custpage_fut_cerrar', label:'Cerrar',
-                functionName:'futCerrar(' + Number(rec.id) + ')'
+                id: 'custpage_fut_cerrar', label: 'Cerrar',
+                functionName: 'futCerrar(' + Number(rec.id) + ')'
             });
-            // El botón abre las validaciones aunque exista un pendiente;
-            // el POST no permite cerrar hasta resolverlo.
         }
         if (exentoPorFormulario(rec, cfg)) {
             // Sin botón de aprobación FUT ni de aprobación nativa.
@@ -401,6 +464,8 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         const cfg = C.get();
         validarCambioClienteMostrador(ctx, prior, cfg);
         if (Close.isClosed(rec)) {
+            // El Suitelet realiza el cierre en fases. No se puede establecer
+            // el candado directamente ni forzar Closed/H en la OV.
             if (!is(ctx, 'EDIT') || runtime.executionContext !== runtime.ContextType.SUITELET)
                 C.fail('El cierre definitivo debe realizarse desde el botón Cerrar de la OV.');
             if (!prior) C.fail('No es posible verificar el estado anterior del cierre.');
@@ -410,19 +475,16 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 !datosCierre.mode || !datosCierre.reasonId || !datosCierre.by)
                 C.fail('Se requiere motivo, usuario y modalidad de cierre verificada.');
             if (datosCierre.mode === Close.MODES.BEFORE_APPROVAL) {
-                // Conserva íntegro el cierre FUT previo a la aprobación.
-                const a=Close.validate(prior, cfg);
-                Close.exigirAprobador(prior, cfg,
-                    runtime.getCurrentUser().id, a);
+                // Ruta administrativa de cierre antes de la aprobación.
+                const a = Close.validate(prior, cfg);
+                Close.exigirAprobador(prior, cfg, runtime.getCurrentUser().id, a);
                 return;
             }
-            // Segunda etapa: solo se permite colocar candado FUT cuando
-            // NetSuite YA persistió el estado Closed (H) y todas las líneas
-            // están cerradas. Ninguna modificación directa de orderstatus.
+            // En cierres posteriores al surtido se exige que NetSuite YA
+            // haya confirmado Closed/H, con todas las líneas cerradas.
             Close.verifyNativeClosed(prior);
-            Close.exigirAprobador(prior, cfg,
-                runtime.getCurrentUser().id,
-                {mode:Close.MODES.RECONCILE});
+            Close.exigirAprobador(prior, cfg, runtime.getCurrentUser().id,
+                {mode: Close.MODES.RECONCILE});
             if (datosCierre.nativeConfirmed !== true)
                 C.fail('Falta la confirmación de estado nativo Closed.');
             if (datosCierre.financialReviewed !== true)
@@ -492,6 +554,7 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 }
                 const h = M.resetApprovals(rec, anterior, create);
                 liberarPorFormularioExcluido(rec, h, cfg);
+                if (create) auditarLiberacionDirecta(ctx, rec, cfg, 'ANTES_GUARDAR');
                 log.audit({title: 'FUT FORMULARIO EXCLUIDO - DIRECTO FULFILLMENT',
                     details: JSON.stringify({
                         orden: rec.id || null,
@@ -544,6 +607,11 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
             } else {
                 M.sync(rec, cfg, M.readHistory(rec));
             }
+            if (create) auditarLiberacionDirecta(ctx, rec, cfg, 'ANTES_GUARDAR', {
+                terminosCliente: x ? String(x.terms || '') : null,
+                precioCliente: x ? String(x.price || '') : null,
+                coincideBase: !!baseExento
+            });
             log.audit({title: 'FUT Inicio/Reaprobación', details: JSON.stringify({
                 id: rec.id || null, tranid: value(rec, 'tranid'), evento: event,
                 ciclo: M.readHistory(rec).cycle, form: value(rec, 'customform'),
@@ -644,13 +712,136 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         return cambios.join(', ');
     }
 
+    // PRUEBA SANDBOX: conciliar el estado nativo contra una decision FUT ya
+    // documentada en el historial. No depende de un ID fijo de formulario.
+    // No interviene en licitaciones, rechazos, cierres ni decisiones ambiguas.
+    function decisionEstadoFut(rec, cfg, historial) {
+        if (!nonTender(rec) || Close.isClosed(rec)) return null;
+        if (historial.state === 'closed' || historial.state === 'rejected') return null;
+        const formulario = String(value(rec, 'customform') || '');
+        const esExcluido = cfg.excluded.includes(formulario);
+        const esInicial = controlled(rec, cfg);
+
+        // 1. Formulario excluido: cualquier cliente, sin matrices FUT.
+        if (historial.state === 'approved' && esExcluido &&
+            historial.formExemption &&
+            String(historial.formExemption.form || '') === formulario &&
+            historial.formExemption.reason === 'FORMULARIO_EXCLUIDO') {
+            return {estado: 'B', motivo: 'EXENCION_FORMULARIO'};
+        }
+
+        // 2. Formulario restringido: Contado + Precio publico GENERAL.
+        // Validamos el marcador guardado Y el perfil actual del cliente; la
+        // existencia de otros checks comerciales no cancela esta exencion.
+        if (historial.state === 'approved' && esInicial && !esExcluido &&
+            historial.baseExemption &&
+            String(historial.baseExemption.terms || '') === String(cfg.baseTerms || '') &&
+            String(historial.baseExemption.price || '') === String(cfg.basePrice || '') &&
+            M.clienteCoincideBase(rec, cfg)) {
+            return {estado: 'B', motivo: 'EXENCION_PERFIL_BASE'};
+        }
+
+        // 3. Con autorizaciones PENDIENTES: impedir persistencia accidental en B.
+        // Solamente con estado active y evidencia explicita del proceso FUT.
+        if (historial.state === 'active' && !esExcluido) {
+            if (historial.generalApproval &&
+                historial.generalApproval.state === 'pending' &&
+                aprobacionGeneral(rec, cfg)) {
+                return {estado: 'A', motivo: 'APROBACION_GENERAL_PENDIENTE'};
+            }
+            if (esInicial && !historial.baseExemption &&
+                !historial.formExemption && M.checked(rec).length > 0) {
+                return {estado: 'A', motivo: 'MATRICES_PENDIENTES'};
+            }
+        }
+        // Sin historial concluyente: nunca forzar aprobacion ni liberacion.
+        return null;
+    }
+
+    function conciliarEstadoFut(ctx, rec, cfg) {
+        if (!is(ctx, 'CREATE') && !is(ctx, 'EDIT')) return {intentado: false};
+        const actual = String(value(rec, 'orderstatus') || '');
+        // No tocar ordenes surtidas, facturadas, cerradas o canceladas.
+        if (actual !== 'A' && actual !== 'B') return {intentado: false};
+
+        let historial;
+        let decision;
+        try {
+            historial = M.readHistory(rec);
+            decision = decisionEstadoFut(rec, cfg, historial);
+        } catch (e) {
+            // Un error de lectura o de validacion de perfil comercial
+            // no debe impedir el registro de historial/notificaciones FUT.
+            log.error({title: 'FUT_CONCILIACION_ESTADO_ERROR',
+                details: JSON.stringify({ordenId: rec.id,
+                    formulario: String(value(rec, 'customform') || ''),
+                    fase: 'VALIDACION', codigo: e.name || '',
+                    mensaje: String(e.message || e)})});
+            return {intentado: false};
+        }
+        if (!decision || actual === decision.estado) return {intentado: false};
+
+        const id = rec.id;
+        const formulario = String(value(rec, 'customform') || '');
+        const ciclo = historial.cycle || null;
+        const historialOriginal = String(value(rec, F.history) || '');
+        const detalleBase = {
+            ordenId: id,
+            formulario,
+            evento: is(ctx, 'CREATE') ? 'CREATE' : 'EDIT',
+            motivo: decision.motivo,
+            estadoOriginal: actual,
+            estadoEsperado: decision.estado,
+            ciclo
+        };
+        log.audit({title: 'FUT_CONCILIACION_ESTADO_INICIO',
+            details: JSON.stringify(detalleBase)});
+
+        try {
+            // Segunda operacion sobre la OV persistida. No actualizar
+            // historial, matriz, cliente, importes ni campos de cierre.
+            rec.setValue({fieldId: 'orderstatus', value: decision.estado});
+            const idGuardado = rec.save({
+                enableSourcing: false,
+                ignoreMandatoryFields: false
+            });
+            const verificado = loadCurrent(idGuardado || id);
+            const estadoFinal = String(value(verificado, 'orderstatus') || '');
+            const mismoHistorial =
+                String(value(verificado, F.history) || '') === historialOriginal;
+            const result = Object.assign({}, detalleBase, {
+                estadoPersistido: estadoFinal,
+                historialIntacto: mismoHistorial
+            });
+            if (estadoFinal === decision.estado && mismoHistorial) {
+                log.audit({title: 'FUT_CONCILIACION_ESTADO_OK',
+                    details: JSON.stringify(result)});
+            } else {
+                log.error({title: 'FUT_CONCILIACION_ESTADO_NO_CONFIRMADO',
+                    details: JSON.stringify(result)});
+            }
+        } catch (e) {
+            // No volver a intentar ni ocultar la OV ya creada.
+            log.error({title: 'FUT_CONCILIACION_ESTADO_ERROR',
+                details: JSON.stringify(Object.assign({}, detalleBase, {
+                    codigo: e.name || '', mensaje: String(e.message || e)
+                }))});
+        }
+        return {intentado: true};
+    }
+
     function afterSubmit(ctx) {
         if (!is(ctx, 'CREATE') && !is(ctx, 'EDIT')) return;
         try {
             const id = ctx.newRecord.id;
-            const rec = loadCurrent(id);
+            let rec = loadCurrent(id);
             if (Close.isClosed(rec)) return; // CIERRE se registra sólo en Suitelet.
             const cfg = C.get();
+            auditarLiberacionDirecta(ctx, rec, cfg, 'DESPUES_GUARDAR');
+            const correccion = conciliarEstadoFut(ctx, rec, cfg);
+            // Los logs de historial y notificaciones deben usar el estado
+            // realmente persistido tras la posible segunda escritura.
+            if (correccion.intentado) rec = loadCurrent(id);
             if (!controlled(rec, cfg) && !reapproval(rec, cfg)) return;
             const create = is(ctx, 'CREATE');
             const actual = M.readHistory(rec);
