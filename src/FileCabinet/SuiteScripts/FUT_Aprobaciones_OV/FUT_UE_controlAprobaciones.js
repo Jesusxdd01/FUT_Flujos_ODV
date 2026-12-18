@@ -1,15 +1,15 @@
 /**
  * @NApiVersion 2.1
  * @NScriptType UserEventScript
- * FUT | Condiciones, aprobaciones, historial y cierre definitivo.
+ * FUT | Condiciones, aprobaciones, conciliación de estados y cliente post-surtido.
  * Script: customscript_fut_ue_ordenAprob
  * Deploy: customdeploy_fut_ue_ordenAprob
  */
 define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serverWidget', 'N/search',
         './FUT_MD_configAprobaciones', './FUT_MD_motorAprobaciones',
-        './FUT_MD_historialAprobaciones', './FUT_MD_cierreOV',
+        './FUT_MD_historialAprobaciones',
         './FUT_MD_notificaciones', './FUT_MD_dispararNotificaciones'],
-    (record, runtime, error, log, message, serverWidget, search, C, M, H, Close, N, T) => {
+    (record, runtime, error, log, message, serverWidget, search, C, M, H, N, T) => {
 
     const F = C.F;
     const eq = (a, b) => String(a === null || a === undefined ? '' : a) ===
@@ -62,45 +62,66 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
     }
 
 
-    function closedBlocked() {
-        C.fail('Esta orden de venta está cerrada definitivamente. ' +
-            'No es posible editarla, aprobarla, reabrirla ni eliminarla.');
-    }
     function loadCurrent(id) {
         return record.load({type: record.Type.SALES_ORDER, id, isDynamic: false});
     }
 
-    // Restricción de cambio de cliente en los formularios excluidos de CONFIG_UNICA.
-    // El perfil protegido usa lockTerms y lockPrice, no baseTerms ni basePrice.
-    // Se evalúa únicamente el cliente previamente guardado en la OV.
-    const MSG_MOSTRADOR =
-        'Para evitar inconsistencias con las transacciones relacionadas, ' +
-        'deberá realizar el proceso de devolución, cierre y creación ' +
-        'de una nueva orden de venta.';
+    // NUEVA REGLA (17-dic-2026): proteger al CLIENTE únicamente si la OV
+    // pertenece o pertenecía a un formulario EXCLUIDO y YA tuvo surtido.
+    // No depende de términos, nivel de precio, usuario ni estado pendiente B.
+    // Una devolución NO elimina la evidencia histórica del Item Fulfillment.
+    const MSG_CLIENTE_EJECUTADO =
+        'No es posible cambiar el cliente porque esta orden de venta ya tiene ' +
+        'surtidos registrados, parciales o completos. Debe conservarse el ' +
+        'cliente original para mantener la trazabilidad operativa.';
 
-    function idCampoSeleccion(valor) {
-        if (Array.isArray(valor)) {
-            return valor.length ? idCampoSeleccion(valor[0]) : '';
-        }
-        if (valor && typeof valor === 'object') {
-            return String(valor.value || '');
-        }
-        return String(valor || '');
-    }
+    function haySurtidoReal(orden) {
+        // Solo se consulta una OV ya guardada. Un pedido recién creado no
+        // puede tener Item Fulfillment relacionado.
+        if (!orden || !orden.id) return false;
 
-    function clienteEsPerfilMostrador(clienteId, cfg) {
-        // Sin cliente o sin ambos criterios protegidos, no se aplica la restricción.
-        if (!clienteId || !cfg.lockTerms || !cfg.lockPrice) return false;
-        const datos = search.lookupFields({
-            type: search.Type.CUSTOMER,
-            id: clienteId,
-            columns: ['terms', 'pricelevel']
-        });
-        const terminosId = idCampoSeleccion(datos.terms);
-        const precioId = idCampoSeleccion(datos.pricelevel);
-        return !!terminosId && !!precioId &&
-            terminosId === cfg.lockTerms &&
-            precioId === cfg.lockPrice;
+        // Indicador nativo por línea. No depende de orderstatus, por lo que
+        // también se conserva para pedidos ya facturados o nativamente cerrados.
+        try {
+            const lineas = orden.getLineCount({sublistId: 'item'});
+            for (let i = 0; i < lineas; i++) {
+                let cantidad = null;
+                try {
+                    cantidad = orden.getSublistValue({
+                        sublistId: 'item', fieldId: 'quantityfulfilled', line: i
+                    });
+                } catch (e) { /* líneas no surtibles pueden no ofrecer el campo */ }
+                if (Number(cantidad || 0) > 0) return true;
+            }
+        } catch (e) {
+            // No asumir ausencia de ejecución: continuar a búsqueda de IF.
+            log.debug({title: 'FUT CLIENTE: cantidades de líneas no disponibles',
+                details: String(e.message || e)});
+        }
+
+        // Evidencia histórica: Item Fulfillment que ya alcanzó SHIPPED.
+        // Una RMA / devolución posterior no borra este antecedente.
+        // Picked/Packed por sí solos aún NO cuentan como surtido ejecutado.
+        try {
+            return (search.create({
+                type: search.Type.ITEM_FULFILLMENT,
+                filters: [
+                    ['createdfrom', 'anyof', String(orden.id)], 'AND',
+                    ['mainline', 'is', 'T'], 'AND',
+                    ['status', 'anyof', 'ItemShip:C']
+                ],
+                columns: ['internalid']
+            }).run().getRange({start: 0, end: 1}) || []).length > 0;
+        } catch (e) {
+            // FALLAR SEGURO: si NetSuite no permite verificar el historial,
+            // no se autoriza cambiar el cliente por una falla en la búsqueda.
+            log.error({title: 'FUT CLIENTE: error verificando surtidos',
+                details: JSON.stringify({orden: orden.id,
+                    mensaje: String(e.message || e)})});
+            C.fail('No fue posible comprobar si la orden tiene surtidos. ' +
+                'Por seguridad no puede modificarse el cliente hasta ' +
+                'completar esta validación. Contacte a soporte.');
+        }
     }
 
     function excluido(rec, cfg) {
@@ -192,37 +213,30 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         }
     }
 
-    function validarCambioClienteMostrador(ctx, anterior, cfg) {
-        // CREATE no tiene cliente previamente guardado: no aplica la restricción.
+    function validarCambioClientePostSurtido(ctx, anterior, cfg) {
         if (!anterior || !(is(ctx, 'EDIT') || is(ctx, 'XEDIT'))) return;
-        // XEDIT puede incluir solamente los campos modificados.
+        // XEDIT entrega registros parciales.
         if (is(ctx, 'XEDIT') && !ctx.newRecord.getFields().includes('entity')) return;
-
         const clienteAntes = value(anterior, 'entity');
         const clienteAhora = value(ctx.newRecord, 'entity');
         if (eq(clienteAntes, clienteAhora)) return;
 
-        // Se considera el formulario anterior o el nuevo para que no pueda
-        // omitirse la restricción cambiando formulario y cliente a la vez.
-        // En XEDIT, si customform no viene en el registro parcial, se usa el anterior.
+        // Proteger también si se intenta cambiar formulario Y cliente en un
+        // mismo guardado (desde uno excluido o hacia uno excluido).
         if (!excluido(anterior, cfg) && !excluido(ctx.newRecord, cfg)) return;
-
-        // Sólo importa el cliente ANTERIOR. No consultar ni evaluar el nuevo.
-        if (clienteEsPerfilMostrador(clienteAntes, cfg)) {
-            C.fail(MSG_MOSTRADOR);
-        }
+        if (haySurtidoReal(anterior)) C.fail(MSG_CLIENTE_EJECUTADO);
     }
 
     function beforeLoad(ctx) {
-        // El Client Script se instala desde la edición para impedir que cambiar
-        // formulario y cliente en una misma sesión eluda la validación visual.
-        // El bloqueo definitivo se ejecuta en beforeSubmit.
+        // El bloqueo visual sólo aplica a formularios EXCLUIDOS con surtido.
+        // El servidor también valida si se cambia formulario y cliente juntos.
         if (is(ctx, 'EDIT')) {
             if (!ctx.newRecord.id) return;
             const cfg = C.get();
             if (!cfg.excluded.length) return;
             const rec = loadCurrent(ctx.newRecord.id);
-            if (!clienteEsPerfilMostrador(value(rec, 'entity'), cfg)) return;
+            // Los formularios controlados u ordinarios no llevan este bloqueo.
+            if (!excluido(rec, cfg) || !haySurtidoReal(rec)) return;
 
             function campoOculto(id, etiqueta, contenido) {
                 const f = ctx.form.addField({
@@ -231,51 +245,29 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 f.defaultValue = String(contenido || '');
                 f.updateDisplayType({displayType: serverWidget.FieldDisplayType.HIDDEN});
             }
-            // Estos campos también son consumidos por saveRecord del Client Script.
-            // No usar el cliente en pantalla como referencia: NetSuite puede
-            // modificarlo por sourcing al cambiar de formulario.
             campoOculto('custpage_fut_cliente_original', 'Cliente original FUT',
                 value(rec, 'entity'));
             campoOculto('custpage_fut_form_original', 'Formulario original FUT',
                 value(rec, 'customform'));
             campoOculto('custpage_fut_forms_excluidos', 'Formularios excluidos FUT',
                 cfg.excluded.join(','));
-
             ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
-            // El aviso aparece solamente si la OV ya usa un formulario excluido.
-            // La comprobación definitiva protege también el cambio simultáneo
-            // de formulario y cliente en beforeSubmit.
             if (excluido(rec, cfg)) {
-                // Sólo inmovilizar el cliente cuando el ORIGINAL guardado
-                // cumple la regla protegida lockTerms + lockPrice.
-                // El beforeSubmit conserva el bloqueo para REST, CSV, XEDIT,
-                // formularios cambiados en la edición y otros accesos.
                 try {
-                    const cliente = ctx.form.getField({id: 'entity'});
-                    if (cliente) {
-                        cliente.updateDisplayType({
+                    const campo = ctx.form.getField({id: 'entity'});
+                    if (campo) {
+                        campo.updateDisplayType({
                             displayType: serverWidget.FieldDisplayType.DISABLED
-                        });
-                    } else {
-                        log.error({
-                            title: 'FUT: campo Cliente no encontrado en formulario',
-                            details: 'No se pudo deshabilitar entity en OV ' + rec.id +
-                                '. La validación de beforeSubmit continúa activa.'
                         });
                     }
                 } catch (e) {
-                    // No impedir abrir la OV por una variante del formulario.
-                    // El Client Script intenta reforzar el bloqueo visual,
-                    // y beforeSubmit siempre valida el cambio de cliente.
-                    log.error({
-                        title: 'FUT: no se pudo deshabilitar Cliente en beforeLoad',
-                        details: String(e.message || e)
-                    });
+                    log.error({title: 'FUT: no se pudo deshabilitar Cliente',
+                        details: String(e.message || e)});
                 }
                 ctx.form.addPageInitMessage({
                     type: message.Type.WARNING,
-                    title: 'No es posible modificar el cliente',
-                    message: MSG_MOSTRADOR,
+                    title: 'Cliente protegido por surtido registrado',
+                    message: MSG_CLIENTE_EJECUTADO,
                     duration: 0
                 });
             }
@@ -287,51 +279,6 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         const rec = loadCurrent(ctx.newRecord.id);
         const aplica = controlled(rec, cfg);
 
-        // La orden controlada utiliza exclusivamente el botón personalizado
-        // Cerrar. Evitar que se ejecute el cierre estándar, que no registra
-        // motivo ni activa el indicador de cierre definitivo.
-        if (aplica) {
-            try {
-                ctx.form.removeButton({id: 'closeremaining'});
-            } catch (e) {
-                log.debug({title: 'Cierre estándar no disponible para ocultar',
-                    details: String(e.message || e)});
-            }
-        }
-
-        if (Close.isClosed(rec)) {
-            ctx.form.addPageInitMessage({
-                type: message.Type.WARNING,
-                title: 'Orden cerrada definitivamente',
-                message: 'Esta orden está cerrada definitivamente. ' +
-                    'No es posible editarla ni continuar con sus autorizaciones.',
-                duration: 0
-            });
-            // El botón Editar no puede eliminarse de forma soportada desde
-            // SuiteScript. beforeSubmit impide guardar modificaciones.
-            try { ctx.form.removeButton({id: 'approve'}); } catch (e) {}
-            return;
-        }
-        // CIERRE SANDBOX (15-dic-2026): conservar el flujo de cierre nativo
-        // para OV sin operar, surtidas y devueltas. La validación definitiva
-        // se realiza también en el Suitelet y antes del guardado.
-        // Independiente de la conciliación de estados de aprobación.
-        let cierreDisponible = false;
-        try {
-            const assessment = Close.assess(rec, cfg);
-            cierreDisponible = Close.usuarioPuedeCerrar(
-                rec, cfg, runtime.getCurrentUser().id, assessment);
-        } catch (e) {
-            log.audit({title: 'FUT CIERRE NO ELEGIBLE', details: JSON.stringify({
-                orden: rec.id, motivo: String(e.message || e)})});
-        }
-        if (cierreDisponible) {
-            ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
-            ctx.form.addButton({
-                id: 'custpage_fut_cerrar', label: 'Cerrar',
-                functionName: 'futCerrar(' + Number(rec.id) + ')'
-            });
-        }
         if (exentoPorFormulario(rec, cfg)) {
             // Sin botón de aprobación FUT ni de aprobación nativa.
             // Las OV antiguas en A se regularizan al editar y guardar.
@@ -439,62 +386,22 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         // IMPORTANTE: también aplica a la acción nativa individual, cuando exista.
         if (is(ctx, 'APPROVE') || is(ctx, 'REJECT')) return;
 
-        // El candado FUT se verifica ANTES de la configuración, formulario y
-        // validaciones ordinarias para proteger todas las rutas de edición.
-        // XEDIT entrega registros parciales: se consulta el registro persistido.
+        // XEDIT entrega registros parciales: validar contra la OV persistida.
         let prior = old;
         if (!is(ctx, 'CREATE') && rec.id && (is(ctx, 'XEDIT') || !prior)) {
             prior = loadCurrent(rec.id);
         }
-        if (prior && Close.isClosed(prior)) closedBlocked();
-
         if (is(ctx, 'DELETE')) return;
 
-        if (is(ctx, 'CREATE')) {
-            // Una copia de OV cerrada no debe heredar el candado definitivo.
-            if (Close.isClosed(rec)) rec.setValue({fieldId: Close.LOCK, value: false});
-        }
-        if (is(ctx, 'XEDIT') && rec.getFields().includes(Close.LOCK)) {
-            C.fail('El indicador de cierre definitivo sólo se administra desde el botón Cerrar OV.');
-        }
-
-        // Aplicar la restricción SOLO a formularios excluidos configurados.
-        // El cliente anterior se obtiene de oldRecord o del registro persistido
-        // en XEDIT; funciona sin importar el rol del usuario.
         const cfg = C.get();
-        validarCambioClienteMostrador(ctx, prior, cfg);
-        if (Close.isClosed(rec)) {
-            // El Suitelet realiza el cierre en fases. No se puede establecer
-            // el candado directamente ni forzar Closed/H en la OV.
-            if (!is(ctx, 'EDIT') || runtime.executionContext !== runtime.ContextType.SUITELET)
-                C.fail('El cierre definitivo debe realizarse desde el botón Cerrar de la OV.');
-            if (!prior) C.fail('No es posible verificar el estado anterior del cierre.');
-            const hCierre = M.readHistory(rec);
-            const datosCierre = hCierre.futClosure;
-            if (hCierre.state !== 'closed' || !datosCierre ||
-                !datosCierre.mode || !datosCierre.reasonId || !datosCierre.by)
-                C.fail('Se requiere motivo, usuario y modalidad de cierre verificada.');
-            if (datosCierre.mode === Close.MODES.BEFORE_APPROVAL) {
-                // Ruta administrativa de cierre antes de la aprobación.
-                const a = Close.validate(prior, cfg);
-                Close.exigirAprobador(prior, cfg, runtime.getCurrentUser().id, a);
-                return;
-            }
-            // En cierres posteriores al surtido se exige que NetSuite YA
-            // haya confirmado Closed/H, con todas las líneas cerradas.
-            Close.verifyNativeClosed(prior);
-            Close.exigirAprobador(prior, cfg, runtime.getCurrentUser().id,
-                {mode: Close.MODES.RECONCILE});
-            if (datosCierre.nativeConfirmed !== true)
-                C.fail('Falta la confirmación de estado nativo Closed.');
-            if (datosCierre.financialReviewed !== true)
-                C.fail('Falta la confirmación de revisión financiera.');
-            return;
-        }
+        validarCambioClientePostSurtido(ctx, prior, cfg);
 
         if (is(ctx, 'XEDIT')) {
             const stored = prior || loadCurrent(rec.id);
-            if (aprobacionGeneral(stored, cfg) &&
+            const cierreNativo = rec.getFields().includes('orderstatus') &&
+                String(value(rec, 'orderstatus') || '') === 'H';
+            // Dejar el cierre Closed/H al procesamiento estándar de NetSuite.
+            if (!cierreNativo && aprobacionGeneral(stored, cfg) &&
                 rec.getFields().includes('orderstatus')) {
                 C.fail('Apruebe desde el botón Aprobar de la orden de venta.');
             }
@@ -503,7 +410,8 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
                 F.history, F.level, F.next]
                 .concat(M.RULES.map(r => r.condition))
                 .concat(M.RULES.flatMap(r => [r.approved].concat(r.first ? [r.first] : []))));
-            if (rec.getFields().some(id => unsafe.has(id))) C.fail(
+            if (rec.getFields().some(id => unsafe.has(id) &&
+                !(cierreNativo && id === 'orderstatus'))) C.fail(
                 'La edición en línea de cliente, importes, formularios o campos ' +
                 'de aprobación no está permitida. Abra la OV en edición completa.');
             return;
@@ -716,7 +624,7 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
     // documentada en el historial. No depende de un ID fijo de formulario.
     // No interviene en licitaciones, rechazos, cierres ni decisiones ambiguas.
     function decisionEstadoFut(rec, cfg, historial) {
-        if (!nonTender(rec) || Close.isClosed(rec)) return null;
+        if (!nonTender(rec)) return null;
         if (historial.state === 'closed' || historial.state === 'rejected') return null;
         const formulario = String(value(rec, 'customform') || '');
         const esExcluido = cfg.excluded.includes(formulario);
@@ -830,12 +738,92 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         return {intentado: true};
     }
 
+    // AUDITORÍA FUT DE ACCIONES NATIVAS (18-dic-2026).
+    // Observa el cambio ya persistido. No altera estado, líneas, autorizaciones,
+    // ciclos, permisos, motivos ni la mecánica estándar de NetSuite.
+    // Se ejecuta para todos los formularios, incluidos los excluidos 100/151.
+    function registrarEstadoTerminalNativo(ctx, rec) {
+        const eventoCancel = is(ctx, 'CANCEL');
+        const eventoEdit = is(ctx, 'EDIT') || is(ctx, 'XEDIT');
+        if (!eventoCancel && !eventoEdit) return;
+
+        const estado = String(value(rec, 'orderstatus') || '');
+        const esCancelacion = estado === 'C' && (eventoCancel || eventoEdit);
+        const esCierre = estado === 'H' && eventoEdit;
+        if (!esCancelacion && !esCierre) return;
+
+        let previo = '';
+        try {
+            if (ctx.oldRecord) {
+                previo = String(value(ctx.oldRecord, 'orderstatus') || '');
+            }
+        } catch (e) {
+            // Un evento XEDIT puede entregar sólo ciertos campos.
+            log.debug({title: 'FUT NATIVO estado anterior no disponible',
+                details: String(e.message || e)});
+        }
+        // El evento CANCEL explícito prevalece incluso si NetSuite entrega
+        // una fotografía parcial. En EDIT/XEDIT sólo registrar la transición.
+        if (!eventoCancel && previo === estado) return;
+
+        const ordenId = Number(rec.id);
+        const tipo = esCancelacion ? 'CANCELACIÓN' : 'CIERRE';
+        const sufijo = esCancelacion ? 'CANCELACION_NATIVA' : 'CIERRE_NATIVO';
+        let ciclo = 1;
+        let estadoFut = 'sin_historial';
+        try {
+            const historia = M.readHistory(rec);
+            ciclo = Number(historia.cycle) || 1;
+            estadoFut = String(historia.state || 'sin_historial');
+        } catch (e) {
+            // La auditoría nativa no depende de que la OV tenga un historial
+            // FUT legible; no alterar el cierre/cancelación ya ejecutados.
+            log.error({title: 'FUT HISTORIAL NATIVO: lectura de ciclo',
+                details: JSON.stringify({ordenId, error: String(e.message || e)})});
+        }
+
+        const descripcion = esCancelacion
+            ? 'Cancelación nativa de NetSuite: orden cancelada antes de completar su aprobación.'
+            : 'Cierre nativo de NetSuite: orden cerrada mediante la funcionalidad estándar.';
+        const clave = 'FUT_EVT_' + ordenId + '_' + sufijo;
+        // El externalid del módulo H mantiene una clave única por OV/tipo;
+        // repetir una edición no debe generar registros duplicados.
+        const resultado = H.registrarSeguro({
+            ordenId,
+            usuarioId: runtime.getCurrentUser().id,
+            tipo,
+            ciclo,
+            detalle: descripcion + ' Evento: ' + String(ctx.type) +
+                '. Estado de autorizaciones FUT al registrar: ' + estadoFut + '.',
+            estadoAnterior: (previo || 'NO DISPONIBLE') + '/' + estadoFut,
+            estadoNuevo: estado + '/' + estadoFut,
+            origen: 'USER_EVENT_NATIVO',
+            envios: [],
+            clave
+        });
+        if (!resultado.ok) {
+            log.error({title: 'FUT HISTORIAL NATIVO PENDIENTE',
+                details: JSON.stringify({ordenId, tipo, clave,
+                    mensaje: resultado.mensaje,
+                    nota: 'Verificar la lista customlist_fut_apr_evento y el externalid único.'})});
+        } else {
+            log.audit({title: 'FUT HISTORIAL NATIVO OK',
+                details: JSON.stringify({ordenId, tipo, clave, evento: ctx.type,
+                    estadoAnterior: previo || null, estadoFinal: estado})});
+        }
+    }
+
     function afterSubmit(ctx) {
-        if (!is(ctx, 'CREATE') && !is(ctx, 'EDIT')) return;
+        const esFlujoAprobacion = is(ctx, 'CREATE') || is(ctx, 'EDIT');
+        const esAuditoriaNativa = is(ctx, 'CANCEL') || is(ctx, 'EDIT') || is(ctx, 'XEDIT');
+        if (!esFlujoAprobacion && !esAuditoriaNativa) return;
         try {
             const id = ctx.newRecord.id;
             let rec = loadCurrent(id);
-            if (Close.isClosed(rec)) return; // CIERRE se registra sólo en Suitelet.
+            // Registrar primero la transición terminal, antes de cualquier
+            // retorno para formularios excluidos o flujos no controlados.
+            if (esAuditoriaNativa) registrarEstadoTerminalNativo(ctx, rec);
+            if (!esFlujoAprobacion) return;
             const cfg = C.get();
             auditarLiberacionDirecta(ctx, rec, cfg, 'DESPUES_GUARDAR');
             const correccion = conciliarEstadoFut(ctx, rec, cfg);

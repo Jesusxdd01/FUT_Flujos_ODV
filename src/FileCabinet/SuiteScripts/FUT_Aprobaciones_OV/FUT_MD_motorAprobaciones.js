@@ -57,7 +57,7 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
 
     // Exención PRIORITARIA para formularios de aprobación inicial: basta con que
     // ambos atributos del cliente coincidan con la configuración comercial BASE.
-    // No utilizar lockTerms / lockPrice: son para proteger el cambio de cliente.
+    // No utilizar lockTerms / lockPrice: campos heredados, ajenos a la exención base.
     function coincideBase(terms, price, cfg) {
         return !!cfg.baseTerms && !!cfg.basePrice && !!terms && !!price &&
             String(terms) === String(cfg.baseTerms) &&
@@ -344,13 +344,8 @@ define(['N/search', 'N/error', './FUT_MD_configAprobaciones'],
         writeHistory(rec,h);
 
         
-        if (cfg.closeOnReject) {
-            const n=rec.getLineCount({sublistId:'item'});
-            for (let i=0; i<n; i++) {
-                rec.setSublistValue({sublistId:'item',fieldId:'isclosed',line:i,value:true});
-            }
-        }
-        return {reason:text,closedLines:!!cfg.closeOnReject};
+        // Cierre exclusivamente NATIVO: rechazar no debe cerrar líneas.
+        return {reason:text,closedLines:false};
     }
     return {RULES,checked,readHistory,writeHistory,blankHistory,refreshConditions,
         coincideBase,clienteCoincideBase,matrix,

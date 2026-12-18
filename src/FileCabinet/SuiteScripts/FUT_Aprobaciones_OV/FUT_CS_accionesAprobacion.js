@@ -1,17 +1,17 @@
 /**
  * @NApiVersion 2.1
  * @NScriptType ClientScript
- * FUT | Botones de aprobación, rechazo y cierre definitivo en modo VIEW.
+ * FUT | Botones de aprobación/rechazo y control visual del cliente.
  * Se adjunta mediante form.clientScriptModulePath (no despliegue global).
  */
 define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     const scriptId = 'customscript_fut_sl_ordenAprob';
     const deploymentId = 'customdeploy_fut_sl_ordenAprob';
     let busy = false;
-    const MSG_MOSTRADOR =
-        'Para evitar inconsistencias con las transacciones relacionadas, ' +
-        'deberá realizar el proceso de devolución, cierre y creación ' +
-        'de una nueva orden de venta.';
+    const MSG_CLIENTE_EJECUTADO =
+        'No es posible cambiar el cliente porque esta orden ya tiene ' +
+        'surtidos registrados, parciales o completos. Debe conservarse ' +
+        'el cliente original para mantener la trazabilidad operativa.';
 
     const str = v => String(v === null || v === undefined ? '' : v).trim();
 
@@ -22,7 +22,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
 
     function clienteProtegidoModificado(rec) {
         // Los campos custpage se precargan desde beforeLoad cuando el
-        // cliente guardado cumple los términos y nivel protegidos en CONFIG_UNICA.
+        // cliente guardado cumple surtidos y está vinculada a un formulario excluido.
         const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
         const actual = str(valorSeguro(rec, 'entity'));
         if (!original || original === actual) return false;
@@ -37,7 +37,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
 
     function bloqueoVisualAplicable(rec) {
         // Los custpage_* sólo existen si el cliente ORIGINAL guardado
-        // cumple lockTerms + lockPrice, comprobado por el User Event.
+        // ya tiene surtidos, comprobados por el User Event.
         const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
         if (!original) return false;
         const forms = str(valorSeguro(rec, 'custpage_fut_forms_excluidos'))
@@ -73,7 +73,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
         // Aviso anticipado: el servidor volverá a verificar antes de guardar.
         if (!clienteProtegidoModificado(context.currentRecord)) return;
         actualizarBloqueoVisual(context.currentRecord);
-        dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_MOSTRADOR});
+        dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_CLIENTE_EJECUTADO});
     }
 
     function saveRecord(context) {
@@ -81,7 +81,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
         // El User Event es la autoridad para cambios por otras vías.
         if (!clienteProtegidoModificado(context.currentRecord)) return true;
         actualizarBloqueoVisual(context.currentRecord);
-        dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_MOSTRADOR});
+        dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_CLIENTE_EJECUTADO});
         return false;
     }
 
@@ -140,29 +140,10 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     function futRechazar(id) {
         openPopup(id, 'reject', 'futRechazo', 'registrar el rechazo');
     }
-    function futCerrar(id) {
-        if (busy) return;
-        // La advertencia y confirmación se muestran desde la propia OV.
-        // Aceptar abre el formulario de motivo; todavía NO cierra la orden.
-        dialog.confirm({
-            title: 'Atención: cierre definitivo',
-            message: 'Esta orden de venta se cerrará definitivamente una vez que ' +
-                'selecciones el motivo y confirmes la operación. ' +
-                'Después del cierre no será posible editarla ni aprobarla nuevamente. ' +
-                '¿Deseas continuar?'
-        }).then(yes => {
-            if (!yes || busy) return;
-            openPopup(id, 'close', 'futCierre', 'seleccionar el motivo de cierre',
-                {confirmed: 'T'});
-        }).catch(e => dialog.alert({
-            title: 'No se pudo mostrar la confirmación de cierre',
-            message: String(e.message || e)
-        }));
-    }
     function pageInit(context) {
         // El cliente protegido queda deshabilitado al abrir en EDIT si
         // el formulario original o actual está excluido.
         actualizarBloqueoVisual(context.currentRecord);
     }
-    return {pageInit, fieldChanged, saveRecord, futAprobar, futRechazar, futCerrar};
+    return {pageInit, fieldChanged, saveRecord, futAprobar, futRechazar};
 });

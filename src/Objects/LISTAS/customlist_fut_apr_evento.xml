@@ -8,6 +8,10 @@
       <isinactive>F</isinactive>
       <value>APROBACIÓN</value>
     </customvalue>
+    <customvalue scriptid="val_24134147_4672042_sb1_216">
+      <isinactive>F</isinactive>
+      <value>CANCELACIÓN</value>
+    </customvalue>
     <customvalue scriptid="val_24127808_4672042_sb1_671">
       <isinactive>F</isinactive>
       <value>CIERRE</value>
