@@ -9,9 +9,9 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     const deploymentId = 'customdeploy_fut_sl_ordenAprob';
     let busy = false;
     const MSG_CLIENTE_EJECUTADO =
-        'No es posible cambiar el cliente porque esta orden ya tiene ' +
-        'surtidos registrados, parciales o completos. Debe conservarse ' +
-        'el cliente original para mantener la trazabilidad operativa.';
+        'No es posible cambiar el cliente porque esta orden de venta ya tiene ' +
+        'surtidos o facturación registrados, parciales o completos. Debe ' +
+        'conservarse el cliente original para mantener la trazabilidad operativa.';
 
     const str = v => String(v === null || v === undefined ? '' : v).trim();
 
@@ -21,64 +21,33 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
     }
 
     function clienteProtegidoModificado(rec) {
-        // Los campos custpage se precargan desde beforeLoad cuando el
-        // cliente guardado cumple surtidos y está vinculada a un formulario excluido.
+        // El campo oculto existe sólo si el check está activo y el User
+        // Event detectó ejecución o facturación en la orden guardada.
         const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
         const actual = str(valorSeguro(rec, 'entity'));
-        if (!original || original === actual) return false;
-
-        // La lista de formularios excluidos también proviene de CONFIG_UNICA.
-        const formularios = str(valorSeguro(rec, 'custpage_fut_forms_excluidos'))
-            .split(/[\s,;]+/).filter(Boolean);
-        const formOriginal = str(valorSeguro(rec, 'custpage_fut_form_original'));
-        const formActual = str(valorSeguro(rec, 'customform'));
-        return formularios.includes(formOriginal) || formularios.includes(formActual);
-    }
-
-    function bloqueoVisualAplicable(rec) {
-        // Los custpage_* sólo existen si el cliente ORIGINAL guardado
-        // ya tiene surtidos, comprobados por el User Event.
-        const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
-        if (!original) return false;
-        const forms = str(valorSeguro(rec, 'custpage_fut_forms_excluidos'))
-            .split(/[\s,;]+/).filter(Boolean);
-        const formOriginal = str(valorSeguro(rec, 'custpage_fut_form_original'));
-        const formActual = str(valorSeguro(rec, 'customform'));
-        // Si el formulario ANTERIOR era excluido, no permitir esquivar el
-        // bloqueo cambiando de formulario antes de cambiar de cliente.
-        return forms.includes(formOriginal) || forms.includes(formActual);
+        return !!original && original !== actual;
     }
 
     function actualizarBloqueoVisual(rec) {
-        // La deshabilitación es únicamente de interfaz; beforeSubmit
-        // siempre es la autoridad, incluso en Web Services y XEDIT.
-        const original = str(valorSeguro(rec, 'custpage_fut_cliente_original'));
-        if (!original) return;
+        // No reactivar campos deshabilitados por NetSuite u otros scripts.
+        // El candado ya no depende del formulario.
+        if (!str(valorSeguro(rec, 'custpage_fut_cliente_original'))) return;
         try {
             const campo = rec.getField({fieldId: 'entity'});
-            if (campo) campo.isDisabled = bloqueoVisualAplicable(rec);
+            if (campo) campo.isDisabled = true;
         } catch (e) {
-            // En algunas variantes de formulario NetSuite no expone el campo.
-            // La validación server-side continúa vigente.
+            // beforeSubmit sigue siendo la autoridad.
         }
     }
 
     function fieldChanged(context) {
         if (context.fieldId !== 'entity' && context.fieldId !== 'customform') return;
-        if (context.fieldId === 'customform') {
-            // Incluye el caso: formulario común -> formulario excluido
-            // en la misma pantalla de edición.
-            actualizarBloqueoVisual(context.currentRecord);
-        }
-        // Aviso anticipado: el servidor volverá a verificar antes de guardar.
-        if (!clienteProtegidoModificado(context.currentRecord)) return;
         actualizarBloqueoVisual(context.currentRecord);
+        if (!clienteProtegidoModificado(context.currentRecord)) return;
         dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_CLIENTE_EJECUTADO});
     }
 
     function saveRecord(context) {
-        // Impide el guardado desde la interfaz, sin consultar nuevamente NetSuite.
-        // El User Event es la autoridad para cambios por otras vías.
         if (!clienteProtegidoModificado(context.currentRecord)) return true;
         actualizarBloqueoVisual(context.currentRecord);
         dialog.alert({title: 'Cambio de cliente no permitido', message: MSG_CLIENTE_EJECUTADO});
@@ -141,8 +110,7 @@ define(['N/url', 'N/https', 'N/ui/dialog'], (url, https, dialog) => {
         openPopup(id, 'reject', 'futRechazo', 'registrar el rechazo');
     }
     function pageInit(context) {
-        // El cliente protegido queda deshabilitado al abrir en EDIT si
-        // el formulario original o actual está excluido.
+        // El cliente protegido queda deshabilitado en cualquier formulario.
         actualizarBloqueoVisual(context.currentRecord);
     }
     return {pageInit, fieldChanged, saveRecord, futAprobar, futRechazar};

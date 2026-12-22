@@ -1,7 +1,7 @@
 /**
  * @NApiVersion 2.1
  * @NScriptType UserEventScript
- * FUT | Condiciones, aprobaciones, conciliación de estados y cliente post-surtido.
+ * FUT | Condiciones, aprobaciones, conciliación de estados y bloqueo configurable del cliente post-ejecución o facturación.
  * Script: customscript_fut_ue_ordenAprob
  * Deploy: customdeploy_fut_ue_ordenAprob
  */
@@ -66,62 +66,81 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         return record.load({type: record.Type.SALES_ORDER, id, isDynamic: false});
     }
 
-    // NUEVA REGLA (17-dic-2026): proteger al CLIENTE únicamente si la OV
-    // pertenece o pertenecía a un formulario EXCLUIDO y YA tuvo surtido.
-    // No depende de términos, nivel de precio, usuario ni estado pendiente B.
-    // Una devolución NO elimina la evidencia histórica del Item Fulfillment.
+    // 22-dic-2026: interruptor independiente de matrices, formularios,
+    // condiciones comerciales y perfil base. Sólo CONFIG_UNICA lo habilita.
+    const FIELD_BLOQUEO_CLIENTE = 'custrecord_fut_cfg_lock_customer';
     const MSG_CLIENTE_EJECUTADO =
         'No es posible cambiar el cliente porque esta orden de venta ya tiene ' +
-        'surtidos registrados, parciales o completos. Debe conservarse el ' +
-        'cliente original para mantener la trazabilidad operativa.';
+        'surtidos o facturación registrados, parciales o completos. Debe ' +
+        'conservarse el cliente original para mantener la trazabilidad operativa.';
+    const MSG_ERROR_VALIDACION_CLIENTE =
+        'No fue posible verificar la configuración o las transacciones relacionadas ' +
+        'de la orden. Por seguridad no puede modificarse el cliente hasta ' +
+        'completar esta validación. Contacte a soporte.';
 
-    function haySurtidoReal(orden) {
-        // Solo se consulta una OV ya guardada. Un pedido recién creado no
-        // puede tener Item Fulfillment relacionado.
+    function bloqueoClienteHabilitado() {
+        // Leer el check directamente de la instancia oficial, sin depender
+        // del resultado de C.get(), el perfil comercial o las matrices.
+        const configuracion = record.load({
+            type: C.CFG, id: C.getUniqueId(), isDynamic: false
+        });
+        const activo = value(configuracion, FIELD_BLOQUEO_CLIENTE);
+        if (activo === true || activo === 'T') return true;
+        if (activo === false || activo === 'F') return false;
+        // Un campo inexistente/no legible NO equivale a una desactivación.
+        throw new Error('No fue posible leer ' + FIELD_BLOQUEO_CLIENTE);
+    }
+
+    function hayEjecucionOFacturacion(orden) {
         if (!orden || !orden.id) return false;
 
-        // Indicador nativo por línea. No depende de orderstatus, por lo que
-        // también se conserva para pedidos ya facturados o nativamente cerrados.
+        // Cantidades nativas: tanto surtido como facturación, total o parcial,
+        // sin importar si la línea es inventariable o de servicios.
         try {
             const lineas = orden.getLineCount({sublistId: 'item'});
             for (let i = 0; i < lineas; i++) {
-                let cantidad = null;
-                try {
-                    cantidad = orden.getSublistValue({
-                        sublistId: 'item', fieldId: 'quantityfulfilled', line: i
-                    });
-                } catch (e) { /* líneas no surtibles pueden no ofrecer el campo */ }
-                if (Number(cantidad || 0) > 0) return true;
+                for (const fieldId of ['quantityfulfilled', 'quantitybilled']) {
+                    try {
+                        const cantidad = orden.getSublistValue({
+                            sublistId: 'item', fieldId, line: i
+                        });
+                        if (Number(cantidad || 0) > 0) return true;
+                    } catch (e) { /* continuar con evidencia transaccional */ }
+                }
             }
         } catch (e) {
-            // No asumir ausencia de ejecución: continuar a búsqueda de IF.
             log.debug({title: 'FUT CLIENTE: cantidades de líneas no disponibles',
                 details: String(e.message || e)});
         }
 
-        // Evidencia histórica: Item Fulfillment que ya alcanzó SHIPPED.
-        // Una RMA / devolución posterior no borra este antecedente.
-        // Picked/Packed por sí solos aún NO cuentan como surtido ejecutado.
-        try {
-            return (search.create({
-                type: search.Type.ITEM_FULFILLMENT,
-                filters: [
-                    ['createdfrom', 'anyof', String(orden.id)], 'AND',
-                    ['mainline', 'is', 'T'], 'AND',
-                    ['status', 'anyof', 'ItemShip:C']
-                ],
-                columns: ['internalid']
-            }).run().getRange({start: 0, end: 1}) || []).length > 0;
-        } catch (e) {
-            // FALLAR SEGURO: si NetSuite no permite verificar el historial,
-            // no se autoriza cambiar el cliente por una falla en la búsqueda.
-            log.error({title: 'FUT CLIENTE: error verificando surtidos',
-                details: JSON.stringify({orden: orden.id,
-                    mensaje: String(e.message || e)})});
-            C.fail('No fue posible comprobar si la orden tiene surtidos. ' +
-                'Por seguridad no puede modificarse el cliente hasta ' +
-                'completar esta validación. Contacte a soporte.');
-        }
+        // Mantener la protección tras una devolución: el Item Fulfillment
+        // histórico sigue vinculado. Picked/Packed sin ejecución no bloquea.
+        const surtido = search.create({
+            type: search.Type.ITEM_FULFILLMENT,
+            filters: [
+                ['createdfrom', 'anyof', String(orden.id)], 'AND',
+                ['mainline', 'is', 'T'], 'AND',
+                ['status', 'anyof', 'ItemShip:C']
+            ],
+            columns: ['internalid']
+        }).run().getRange({start: 0, end: 1}) || [];
+        if (surtido.length) return true;
+
+        // Facturación sin surtido (p. ej. servicios) y evidencia histórica
+        // si los documentos siguen existiendo aun después de una reversión.
+        // No limitar a mainline: los vínculos de factura pueden ser por línea.
+        const facturacion = search.create({
+            type: search.Type.TRANSACTION,
+            filters: [
+                ['type', 'anyof', ['CustInvc', 'CashSale']], 'AND',
+                [
+                    ['createdfrom', 'anyof', String(orden.id)], 'OR',
+                    ['appliedtotransaction', 'anyof', String(orden.id)]
+                ]
+            ],
+            columns: ['internalid']
+        }).run().getRange({start: 0, end: 1}) || [];
+        return facturacion.length > 0;
     }
 
     function excluido(rec, cfg) {
@@ -213,7 +232,7 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         }
     }
 
-    function validarCambioClientePostSurtido(ctx, anterior, cfg) {
+    function validarCambioClientePostEjecucion(ctx, anterior) {
         if (!anterior || !(is(ctx, 'EDIT') || is(ctx, 'XEDIT'))) return;
         // XEDIT entrega registros parciales.
         if (is(ctx, 'XEDIT') && !ctx.newRecord.getFields().includes('entity')) return;
@@ -221,56 +240,66 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         const clienteAhora = value(ctx.newRecord, 'entity');
         if (eq(clienteAntes, clienteAhora)) return;
 
-        // Proteger también si se intenta cambiar formulario Y cliente en un
-        // mismo guardado (desde uno excluido o hacia uno excluido).
-        if (!excluido(anterior, cfg) && !excluido(ctx.newRecord, cfg)) return;
-        if (haySurtidoReal(anterior)) C.fail(MSG_CLIENTE_EJECUTADO);
+        // Sólo consultar el interruptor/evidencia si realmente cambia entity.
+        // No intervienen customform, licitación, términos o nivel de precio.
+        let protegido = false;
+        try {
+            protegido = bloqueoClienteHabilitado() && hayEjecucionOFacturacion(anterior);
+        } catch (e) {
+            log.error({title: 'FUT CLIENTE: error de validación',
+                details: JSON.stringify({orden: anterior.id,
+                    mensaje: String(e.message || e)})});
+            C.fail(MSG_ERROR_VALIDACION_CLIENTE);
+        }
+        if (protegido) C.fail(MSG_CLIENTE_EJECUTADO);
     }
 
     function beforeLoad(ctx) {
-        // El bloqueo visual sólo aplica a formularios EXCLUIDOS con surtido.
-        // El servidor también valida si se cambia formulario y cliente juntos.
+        // El candado visual se aplica a cualquier formulario en EDIT.
+        // beforeSubmit repite la validación contra la orden persistida.
         if (is(ctx, 'EDIT')) {
             if (!ctx.newRecord.id) return;
-            const cfg = C.get();
-            if (!cfg.excluded.length) return;
-            const rec = loadCurrent(ctx.newRecord.id);
-            // Los formularios controlados u ordinarios no llevan este bloqueo.
-            if (!excluido(rec, cfg) || !haySurtidoReal(rec)) return;
-
-            function campoOculto(id, etiqueta, contenido) {
-                const f = ctx.form.addField({
-                    id, type: serverWidget.FieldType.TEXT, label: etiqueta
-                });
-                f.defaultValue = String(contenido || '');
-                f.updateDisplayType({displayType: serverWidget.FieldDisplayType.HIDDEN});
-            }
-            campoOculto('custpage_fut_cliente_original', 'Cliente original FUT',
-                value(rec, 'entity'));
-            campoOculto('custpage_fut_form_original', 'Formulario original FUT',
-                value(rec, 'customform'));
-            campoOculto('custpage_fut_forms_excluidos', 'Formularios excluidos FUT',
-                cfg.excluded.join(','));
-            ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
-            if (excluido(rec, cfg)) {
-                try {
-                    const campo = ctx.form.getField({id: 'entity'});
-                    if (campo) {
-                        campo.updateDisplayType({
-                            displayType: serverWidget.FieldDisplayType.DISABLED
-                        });
-                    }
-                } catch (e) {
-                    log.error({title: 'FUT: no se pudo deshabilitar Cliente',
-                        details: String(e.message || e)});
-                }
+            let rec;
+            try {
+                if (!bloqueoClienteHabilitado()) return;
+                rec = loadCurrent(ctx.newRecord.id);
+                if (!hayEjecucionOFacturacion(rec)) return;
+            } catch (e) {
+                // No impedir la edición de otros campos por una falla de lectura.
+                // El servidor deniega únicamente un intento de cambiar entity.
+                log.error({title: 'FUT CLIENTE: error en bloqueo visual',
+                    details: String(e.message || e)});
                 ctx.form.addPageInitMessage({
                     type: message.Type.WARNING,
-                    title: 'Cliente protegido por surtido registrado',
-                    message: MSG_CLIENTE_EJECUTADO,
+                    title: 'Validación de cliente pendiente',
+                    message: MSG_ERROR_VALIDACION_CLIENTE,
                     duration: 0
                 });
+                return;
             }
+
+            const original = ctx.form.addField({
+                id: 'custpage_fut_cliente_original',
+                type: serverWidget.FieldType.TEXT, label: 'Cliente original FUT'
+            });
+            original.defaultValue = String(value(rec, 'entity') || '');
+            original.updateDisplayType({displayType: serverWidget.FieldDisplayType.HIDDEN});
+            ctx.form.clientScriptModulePath = './FUT_CS_accionesAprobacion.js';
+            try {
+                const campo = ctx.form.getField({id: 'entity'});
+                if (campo) campo.updateDisplayType({
+                    displayType: serverWidget.FieldDisplayType.DISABLED
+                });
+            } catch (e) {
+                log.error({title: 'FUT: no se pudo deshabilitar Cliente',
+                    details: String(e.message || e)});
+            }
+            ctx.form.addPageInitMessage({
+                type: message.Type.WARNING,
+                title: 'Cliente protegido por ejecución o facturación',
+                message: MSG_CLIENTE_EJECUTADO,
+                duration: 0
+            });
             return;
         }
         if (!is(ctx, 'VIEW')) return;
@@ -393,8 +422,8 @@ define(['N/record', 'N/runtime', 'N/error', 'N/log', 'N/ui/message', 'N/ui/serve
         }
         if (is(ctx, 'DELETE')) return;
 
+        validarCambioClientePostEjecucion(ctx, prior);
         const cfg = C.get();
-        validarCambioClientePostSurtido(ctx, prior, cfg);
 
         if (is(ctx, 'XEDIT')) {
             const stored = prior || loadCurrent(rec.id);

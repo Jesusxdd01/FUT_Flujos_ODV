@@ -5,9 +5,9 @@
     <files>
         <path>~/FileCabinet/*</path>
     </files>
-    <!--<objects>
-        <path>~/Objects/*l</path>
-    </objects>-->
+    <objects>
+        <path>~/Objects/*</path>
+    </objects>
     <translationimports>
         <path>~/Translations/*</path>
     </translationimports>

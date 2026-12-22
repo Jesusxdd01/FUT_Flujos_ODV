@@ -19,7 +19,7 @@
       <isdeployed>T</isdeployed>
       <loglevel>ERROR</loglevel>
       <recordtype>SALESORDER</recordtype>
-      <status>RELEASED</status>
+      <status>TESTING</status>
     </scriptdeployment>
   </scriptdeployments>
 </clientscript>

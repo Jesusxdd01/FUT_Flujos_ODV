@@ -8,7 +8,7 @@
   <scriptfile>[/SuiteScripts/FUT_Aprobaciones_OV/FUT_SS_enviarNotificaciones.js]</scriptfile>
   <scriptdeployments>
     <scriptdeployment scriptid="customdeploy_fut_ss_notif_respaldo">
-      <isdeployed>T</isdeployed>
+      <isdeployed>F</isdeployed>
       <loglevel>ERROR</loglevel>
       <status>SCHEDULED</status>
       <title>FUT | Enviar notificaciones OV 2</title>
@@ -21,7 +21,7 @@
       </recurrence>
     </scriptdeployment>
     <scriptdeployment scriptid="customdeploy_fut_ss_envio_notif">
-      <isdeployed>T</isdeployed>
+      <isdeployed>F</isdeployed>
       <loglevel>ERROR</loglevel>
       <status>NOTSCHEDULED</status>
       <title>FUT | Enviar notificaciones OV</title>
